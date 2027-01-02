@@ -171,6 +171,30 @@ public:
   // The records, by id.
   const std::map<std::string, record> &records() const noexcept { return _records; }
 
+  // What a relay keeps of its clients across a restart (arisrv --clients-file, ARISRV_IDENTITY.md
+  // 2.10): each record's id, username, first and last seen, and whether it is banned. Its
+  // connections, limits, elevation and device tag are this run's only.
+  //   saved()    the file's text: a kSavedHeader line, then a line for each record, its fields
+  //              tab-separated (id, first seen, last seen, banned 0|1, username). A username has
+  //              no control characters (clean_username), so neither a tab nor a newline.
+  //   restore()  takes TEXT's records, inactive, beside the ones it has. A line that is not one (a
+  //              malformed id, a username clean_username changes) is skipped, as is an id it
+  //              already has. Past max_clients, the ones last seen longest ago are left out; the
+  //              rest are evicted before any client this run sees. Answers how many it took.
+  // The ids only mean the same clients under the same salt (options::salt, salt_file).
+  static constexpr const char *kSavedHeader = "cvc-clients/1";
+  std::string saved() const;
+  std::size_t restore(const std::string &text);
+  // Bumped by each change to what saved() holds, other than an active client's last seen, which
+  // moves on every pass: a caller saves when it changed, and has the last seen as of then.
+  std::uint64_t saved_changes() const noexcept { return _saved_changes; }
+  // The salt in PATH's first line, or, when PATH does not exist, a new random one written there,
+  // so the same device has the same client id after a restart (arisrv --identity-salt-file).
+  // False, with WHY, when PATH has no salt in it or cannot be written.
+  static bool salt_file(const std::string &path, std::string &salt, std::string &why);
+  // Write TEXT to PATH whole: to a file beside it, then renamed over it. Owner-only on POSIX.
+  static bool write_file(const std::string &path, const std::string &text);
+
   // Rename PID's client to REQUESTED (cleaned by clean_username). False, with WHY, when PID has no
   // record (`unavailable`), the name is not one (`invalid`), another active client has it
   // (`invalid`, unless MAKE_UNIQUE, which adds "-2", "-3", ... instead: room_join's request), or it
@@ -346,6 +370,7 @@ private:
   std::set<std::string> _mirrored;             // record ids under kRoot
   std::map<std::string, std::set<std::uint64_t>> _mirrored_seqs; // id -> connection seqs there
   bool _dirty = true;
+  std::uint64_t _saved_changes = 0; // see saved_changes()
   std::set<std::string> _admins;  // the keys of the links rcon elevated
   std::vector<link_ref> _to_kick; // banned clients' links, for take_banned_links
   std::deque<to_locate> _to_locate; // new native connections, for take_to_locate

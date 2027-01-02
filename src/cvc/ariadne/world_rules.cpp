@@ -14,6 +14,7 @@
 */
 
 #include <algorithm>
+#include <cctype> // std::tolower: a flag in any case
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -70,12 +71,15 @@ bool number(const Value &v, const std::string &where, double &out, std::string &
   return true;
 }
 
+// A flag (ARIADNE_SPEC.md 2.2): true/false, yes/no, on/off or y/n in any case, or 1/0.
 bool boolean(const Value &v, const std::string &where, bool &out, std::string &why) {
-  constexpr std::string_view yes[] = {"true", "yes", "on", "1"};
-  constexpr std::string_view no[] = {"false", "no", "off", "0"};
+  constexpr std::string_view yes[] = {"true", "yes", "on", "y", "1"};
+  constexpr std::string_view no[] = {"false", "no", "off", "n", "0"};
+  std::string word = v.is_scalar() ? v.scalar : std::string();
+  std::transform(word.begin(), word.end(), word.begin(),
+                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
   const auto among = [&](const auto &words) {
-    return v.is_scalar() &&
-           std::find(std::begin(words), std::end(words), v.scalar) != std::end(words);
+    return v.is_scalar() && std::find(std::begin(words), std::end(words), word) != std::end(words);
   };
   if (among(yes)) {
     out = true;
@@ -568,9 +572,109 @@ std::string parse_vehicle_starts(const Value &v, std::vector<vehicle_start> &out
   return std::string();
 }
 
+// world: avatars: start: into `out`: "" or what is wrong. The archetypes, the speeds and the
+// drivers are checked once the whole block is read (check_world_rules).
+std::string parse_person_starts(const Value &v, std::vector<person_start> &out,
+                                std::vector<std::string> *warnings) {
+  const std::string where = "world: avatars: start:";
+  if (!v.is_seq())
+    return where + " expects a list ({archetype:, count:, name:, team:, color:, driver:, policy:, "
+                   "speed:, at:, heading:, goal:, route:, loop:, reach:, seed:})";
+  out.clear();
+  std::string why;
+  const auto point = [&](const Value &x, const std::string &at, std::array<double, 2> &p) {
+    return x.is_seq() && x.items.size() >= 2 && number(x.items[0], at, p[0], why) &&
+           number(x.items[1], at, p[1], why);
+  };
+  for (const Value &item : v.items) {
+    const std::string at = where + " [" + std::to_string(out.size()) + "]";
+    if (!item.is_map())
+      return at + " expects a map (archetype:, count:, name:, team:, color:, driver:, policy:, "
+                  "speed:, at:, heading:, goal:, route:, loop:, reach:, seed:)";
+    person_start s;
+    for (const auto &[k, x] : item.entries) {
+      if (k == "archetype" || k == "name" || k == "driver" || k == "policy") {
+        (k == "archetype" ? s.archetype
+         : k == "name"    ? s.name
+         : k == "driver"  ? s.driver
+                          : s.policy) = x.as_string();
+      } else if (k == "count" || k == "team" || k == "seed") {
+        double n = 0.0;
+        if (!number(x, at + " " + k + ":", n, why))
+          return why;
+        if (k == "team") {
+          if (n != std::floor(n) || std::fabs(n) > 1.0e6)
+            return at + " team: expects a whole number";
+          s.team = static_cast<int>(n);
+        } else if (k == "seed") {
+          if (n < 0.0 || n > 9007199254740992.0 || n != std::floor(n))
+            return at + " seed: expects a whole number from 0";
+          s.seed = static_cast<unsigned long long>(n);
+        } else {
+          if (n < 1.0 || n > kMaxPersonStartCount || n != std::floor(n))
+            return at + " count: expects a whole number from 1 to " +
+                   std::to_string(kMaxPersonStartCount);
+          s.count = static_cast<int>(n);
+        }
+      } else if (k == "speed" || k == "reach") {
+        if (!number(x, at + " " + k + ":", k == "speed" ? s.speed : s.reach, why))
+          return why;
+      } else if (k == "color") {
+        if (!x.is_seq() || x.items.size() != 3)
+          return at + " color: expects [r, g, b], each from 0 to 1";
+        for (std::size_t i = 0; i < 3; ++i)
+          if (!number(x.items[i], at + " color:", s.color[i], why) || !(s.color[i] >= 0.0) ||
+              !(s.color[i] <= 1.0))
+            return at + " color: expects [r, g, b], each from 0 to 1";
+        s.has_color = true;
+      } else if (k == "at") {
+        std::array<double, 2> p{};
+        if (!point(x, at + " at:", p))
+          return at + " at: expects [x, y]";
+        s.x = p[0];
+        s.y = p[1];
+        s.placed = true;
+      } else if (k == "heading") {
+        if (!number(x, at + " heading:", s.heading, why))
+          return why;
+        s.has_heading = true;
+      } else if (k == "goal") {
+        std::array<double, 2> p{};
+        if (!point(x, at + " goal:", p))
+          return at + " goal: expects [x, y]";
+        s.gx = p[0];
+        s.gy = p[1];
+        s.has_goal = true;
+      } else if (k == "route") {
+        if (!x.is_seq() || x.items.empty())
+          return at + " route: expects a list of points ([[x, y], ...])";
+        for (const Value &p : x.items) {
+          std::array<double, 2> q{};
+          if (!point(p, at + " route:", q))
+            return at + " route: expects a list of points ([[x, y], ...])";
+          s.route.push_back(q);
+        }
+      } else if (k == "loop") {
+        if (!boolean(x, at + " loop:", s.loop, why))
+          return why;
+      } else {
+        warn(warnings, at + " unknown key '" + k + "', ignored");
+      }
+    }
+    if (s.has_goal && !s.route.empty())
+      return at + " names a goal: and a route:; it walks to one or along the other";
+    if (s.loop && s.route.empty())
+      warn(warnings, at + " loop: without a route: is ignored");
+    out.push_back(std::move(s));
+  }
+  return std::string();
+}
+
 std::string parse_vehicles(const Value &v, std::vector<vehicle_archetype> &out,
                            std::string &intents, std::string &poses,
                            std::vector<vehicle_start> &starts, std::vector<std::string> *warnings) {
+  if (v.is_scalar() && v.empty())
+    return std::string(); // `vehicles:` or `vehicles: ~`: none
   if (!v.is_map())
     return "world: vehicles: expects a map (archetypes:, intents:, poses:, start:)";
   for (const auto &[key, val] : v.entries) {
@@ -621,7 +725,7 @@ std::string parse_spawns(const Value &v, spawn_rules &out, std::vector<std::stri
   const std::string where = "world: spawns:";
   if (!v.is_map())
     return where + " expects a map (policy:, scope:, ford_depth:, keel_clearance:, "
-                   "shore_clearance:, points:)";
+                   "shore_clearance:, near:, points:)";
   std::string why;
   for (const auto &[key, val] : v.entries) {
     if (key == "policy") {
@@ -635,6 +739,9 @@ std::string parse_spawns(const Value &v, spawn_rules &out, std::vector<std::stri
       (key == "ford_depth"       ? out.ford_depth
        : key == "keel_clearance" ? out.keel_clearance
                                  : out.shore_clearance) = n;
+    } else if (key == "near") {
+      if (!boolean(val, where + " near:", out.near_ok, why))
+        return why;
     } else if (key == "points") {
       if (!val.is_seq())
         return where + " points: expects a list of points";
@@ -684,13 +791,29 @@ std::string parse_energy(const Value &v, avatar_energy_policy &e,
   if (!v.is_map())
     return where + " expects a map";
   std::string why;
+  // power_rest (the one refill before section 18.13): each refill_* the map leaves out.
+  double rest_all = 0.0;
+  bool have_all = false;
+  std::set<std::string> refills;
   for (const auto &[key, val] : v.entries) {
     const std::string at = where + " " + key + ":";
+    if (key == "power_rest") {
+      if (!number(val, at, rest_all, why))
+        return why;
+      have_all = true;
+      continue;
+    }
+    if (key.rfind("refill_", 0) == 0)
+      refills.insert(key);
     double *field = key == "force_max"          ? &e.force_max
                     : key == "power_max"        ? &e.power_max
-                    : key == "power_rest"       ? &e.power_rest
+                    : key == "refill_rest"      ? &e.refill_rest
+                    : key == "refill_walk"      ? &e.refill_walk
+                    : key == "refill_run"       ? &e.refill_run
+                    : key == "refill_exhausted" ? &e.refill_exhausted
                     : key == "reserve_max"      ? &e.reserve_max
                     : key == "transport_cost"   ? &e.transport_cost
+                    : key == "run_cost"         ? &e.run_cost
                     : key == "recover_fraction" ? &e.recover_fraction
                                                 : nullptr;
     if (field) {
@@ -707,6 +830,39 @@ std::string parse_energy(const Value &v, avatar_energy_policy &e,
         e.empty = avatar_energy_policy::when_empty::stop;
       else
         return at + " expects rest or stop";
+    } else {
+      warn(warnings, where + " unknown key '" + key + "', ignored");
+    }
+  }
+  if (have_all)
+    for (const auto &[key, field] :
+         {std::pair{"refill_rest", &e.refill_rest}, std::pair{"refill_walk", &e.refill_walk},
+          std::pair{"refill_run", &e.refill_run},
+          std::pair{"refill_exhausted", &e.refill_exhausted}})
+      if (!refills.count(key))
+        *field = rest_all;
+  return std::string();
+}
+
+// world: avatars: shared_reserve: (avatar_shared_policy): its keys over OUT's.
+std::string parse_shared_reserve(const Value &v, avatar_shared_policy &out,
+                                 std::vector<std::string> *warnings) {
+  const std::string where = "world: avatars: shared_reserve:";
+  if (!v.is_map())
+    return where + " expects a map (enabled:, capacity:, regen:, start:)";
+  std::string why;
+  for (const auto &[key, val] : v.entries) {
+    const std::string at = where + " " + key + ":";
+    double *field = key == "capacity" ? &out.capacity
+                    : key == "regen"  ? &out.regen
+                    : key == "start"  ? &out.start
+                                      : nullptr;
+    if (field) {
+      if (!number(val, at, *field, why))
+        return why;
+    } else if (key == "enabled") {
+      if (!boolean(val, at, out.enabled, why))
+        return why;
     } else {
       warn(warnings, where + " unknown key '" + key + "', ignored");
     }
@@ -736,6 +892,117 @@ std::string parse_policy(const Value &v, avatar_policy &p, std::vector<std::stri
   return std::string();
 }
 
+// A YAML null (`~`, `null`, or nothing): a controller's policy key given back to the room.
+bool is_null(const Value &v) {
+  return v.is_scalar() && (v.scalar.empty() || v.scalar == "~" || v.scalar == "null");
+}
+
+// A controller's policy: (avatar_policy_override): avatars: policy:'s keys, each one given set
+// (or, given as ~, cleared: the room's again) and the rest left as they are.
+std::string parse_policy_override(const Value &v, const std::string &where,
+                                  avatar_policy_override &o, std::vector<std::string> *warnings) {
+  if (!v.is_map())
+    return where + " expects a map (max_speed:, allow_vertical:, energy:)";
+  std::string why;
+  const auto num = [&](const Value &val, const std::string &at, std::optional<double> &out) {
+    if (is_null(val)) {
+      out.reset();
+      return true;
+    }
+    double x = 0.0;
+    if (!number(val, at, x, why))
+      return false;
+    out = x;
+    return true;
+  };
+  const auto flag = [&](const Value &val, const std::string &at, std::optional<bool> &out) {
+    if (is_null(val)) {
+      out.reset();
+      return true;
+    }
+    bool b = false;
+    if (!boolean(val, at, b, why))
+      return false;
+    out = b;
+    return true;
+  };
+  for (const auto &[key, val] : v.entries) {
+    const std::string at = where + " " + key + ":";
+    if (key == "max_speed") {
+      if (!num(val, at, o.max_speed))
+        return why;
+    } else if (key == "allow_vertical") {
+      if (!flag(val, at, o.allow_vertical))
+        return why;
+    } else if (key == "energy") {
+      if (is_null(val)) {
+        o.enabled.reset(), o.force_max.reset(), o.power_max.reset(), o.refill_rest.reset();
+        o.refill_walk.reset(), o.refill_run.reset(), o.refill_exhausted.reset();
+        o.reserve_max.reset(), o.transport_cost.reset(), o.run_cost.reset();
+        o.recover_fraction.reset(), o.empty.reset();
+        continue;
+      }
+      if (!val.is_map())
+        return at + " expects a map";
+      // power_rest (the one refill before section 18.13): each refill_* the map leaves out.
+      std::optional<double> rest_all;
+      bool have_all = false;
+      std::set<std::string> refills;
+      for (const auto &[ekey, ev] : val.entries) {
+        const std::string eat = at + " " + ekey + ":";
+        if (ekey == "power_rest") {
+          if (!num(ev, eat, rest_all))
+            return why;
+          have_all = true;
+          continue;
+        }
+        if (ekey.rfind("refill_", 0) == 0)
+          refills.insert(ekey);
+        std::optional<double> *field = ekey == "force_max"          ? &o.force_max
+                                       : ekey == "power_max"        ? &o.power_max
+                                       : ekey == "refill_rest"      ? &o.refill_rest
+                                       : ekey == "refill_walk"      ? &o.refill_walk
+                                       : ekey == "refill_run"       ? &o.refill_run
+                                       : ekey == "refill_exhausted" ? &o.refill_exhausted
+                                       : ekey == "reserve_max"      ? &o.reserve_max
+                                       : ekey == "transport_cost"   ? &o.transport_cost
+                                       : ekey == "run_cost"         ? &o.run_cost
+                                       : ekey == "recover_fraction" ? &o.recover_fraction
+                                                                    : nullptr;
+        if (field) {
+          if (!num(ev, eat, *field))
+            return why;
+        } else if (ekey == "enabled") {
+          if (!flag(ev, eat, o.enabled))
+            return why;
+        } else if (ekey == "empty") {
+          const std::string e = ev.as_string();
+          if (is_null(ev))
+            o.empty.reset();
+          else if (e == "rest")
+            o.empty = avatar_energy_policy::when_empty::rest;
+          else if (e == "stop")
+            o.empty = avatar_energy_policy::when_empty::stop;
+          else
+            return eat + " expects rest or stop";
+        } else {
+          warn(warnings, at + " unknown key '" + ekey + "', ignored");
+        }
+      }
+      if (have_all)
+        for (const auto &[key, field] :
+             {std::pair{"refill_rest", &o.refill_rest}, std::pair{"refill_walk", &o.refill_walk},
+              std::pair{"refill_run", &o.refill_run},
+              std::pair{"refill_exhausted", &o.refill_exhausted}})
+          if (!refills.count(key))
+            *field = rest_all;
+    } else {
+      warn(warnings, where + " unknown key '" + key + "', ignored");
+    }
+  }
+  return std::string();
+}
+
 // The kernel and version an id like `walker@1` names.
 void split_id(const std::string &id, std::string &kernel, int &version) {
   const std::size_t at = id.find('@');
@@ -751,7 +1018,7 @@ void split_id(const std::string &id, std::string &kernel, int &version) {
 }
 
 std::string parse_controllers(const Value &v, std::vector<avatar_controller> &out,
-                              std::vector<std::string> *warnings) {
+                              std::vector<std::string> *warnings, bool amend) {
   const std::string where = "world: controllers:";
   if (!v.is_map())
     return where + " expects a map of controllers by id";
@@ -762,8 +1029,12 @@ std::string parse_controllers(const Value &v, std::vector<avatar_controller> &ou
     ctl.id = id;
     split_id(id, ctl.kernel, ctl.version);
     ctl.params.clear();
+    if (amend) // a change to one in force: what it does not give stays
+      for (const avatar_controller &have : out)
+        if (have.id == id)
+          ctl = have;
     if (!c.is_map() && !c.empty())
-      return at + " expects a map (kernel:, version:, params:)";
+      return at + " expects a map (kernel:, version:, params:, policy:)";
     for (const auto &[key, val] : c.entries) {
       if (key == "kernel") {
         ctl.kernel = val.as_string();
@@ -783,6 +1054,12 @@ std::string parse_controllers(const Value &v, std::vector<avatar_controller> &ou
             return why;
           ctl.params[name] = x;
         }
+      } else if (key == "policy") {
+        if (is_null(val)) // all of it the room's again
+          ctl.policy = {};
+        else if (std::string e = parse_policy_override(val, at + " policy:", ctl.policy, warnings);
+                 !e.empty())
+          return e;
       } else {
         warn(warnings, at + " unknown key '" + key + "', ignored");
       }
@@ -905,9 +1182,39 @@ std::string vehicle_rig_text(const vehicle_rig &r) {
   return o.str();
 }
 
+bool avatar_policy_override::any() const { return !(*this == avatar_policy_override{}); }
+
+avatar_policy avatar_policy_override::over(const avatar_policy &room) const {
+  avatar_policy p = room;
+  p.max_speed = max_speed.value_or(p.max_speed);
+  p.allow_vertical = allow_vertical.value_or(p.allow_vertical);
+  avatar_energy_policy &e = p.energy;
+  e.enabled = enabled.value_or(e.enabled);
+  e.force_max = force_max.value_or(e.force_max);
+  e.power_max = power_max.value_or(e.power_max);
+  e.refill_rest = refill_rest.value_or(e.refill_rest);
+  e.refill_walk = refill_walk.value_or(e.refill_walk);
+  e.refill_run = refill_run.value_or(e.refill_run);
+  e.refill_exhausted = refill_exhausted.value_or(e.refill_exhausted);
+  e.reserve_max = reserve_max.value_or(e.reserve_max);
+  e.transport_cost = transport_cost.value_or(e.transport_cost);
+  e.run_cost = run_cost.value_or(e.run_cost);
+  e.recover_fraction = recover_fraction.value_or(e.recover_fraction);
+  e.empty = empty.value_or(e.empty);
+  return p;
+}
+
 double avatar_controller::param(const std::string &name, double def) const {
   const auto it = params.find(name);
   return it == params.end() ? def : it->second;
+}
+
+double controller_walk_speed(const avatar_controller &c) { return c.param("walk_speed", 2.0); }
+
+double controller_run_speed(const avatar_controller &c) {
+  if (c.kernel == "humanoid" && c.version == 1)
+    return c.param("run_speed", c.param("max_vx", avatar_humanoid{}.max_vx));
+  return c.param("run_speed", 4.0);
 }
 
 const avatar_archetype *world_rules::find_avatar(const std::string &id) const {
@@ -1046,7 +1353,37 @@ bool controller_kernel_known(const std::string &kernel, int version) {
          (kernel == "humanoid" && version == 1);
 }
 
+namespace {
+// "" or what is wrong with policy P, named WHERE: a limit negative or not finite, a
+// recover_fraction outside 0 to 1.
+std::string check_policy(const avatar_policy &p, const std::string &where) {
+  if (!finite_nonnegative(p.max_speed))
+    return where + " max_speed must be zero or more";
+  const avatar_energy_policy &e = p.energy;
+  for (const auto &[name, v] : std::initializer_list<std::pair<const char *, double>>{
+           {"force_max", e.force_max},
+           {"power_max", e.power_max},
+           {"refill_rest", e.refill_rest},
+           {"refill_walk", e.refill_walk},
+           {"refill_run", e.refill_run},
+           {"refill_exhausted", e.refill_exhausted},
+           {"reserve_max", e.reserve_max},
+           {"transport_cost", e.transport_cost},
+           {"run_cost", e.run_cost}})
+    if (!finite_nonnegative(v))
+      return where + " energy: " + name + " must be zero or more";
+  if (!(e.recover_fraction >= 0.0 && e.recover_fraction <= 1.0))
+    return where + " energy: recover_fraction must be from 0 to 1";
+  return std::string();
+}
+} // namespace
+
 std::string check_world_rules(const world_rules &r) {
+  const avatar_shared_policy &sr = r.shared_reserve;
+  if (!finite_nonnegative(sr.capacity) || !finite_nonnegative(sr.regen))
+    return "avatars: shared_reserve: capacity and regen must be zero or more";
+  if (!(sr.start >= 0.0 && sr.start <= sr.capacity))
+    return "avatars: shared_reserve: start must be from 0 to its capacity";
   const cvc::physics::vec3 &g = r.physics.gravity;
   if (!std::isfinite(g.x) || !std::isfinite(g.y) || !std::isfinite(g.z))
     return "physics: gravity must be finite";
@@ -1073,6 +1410,8 @@ std::string check_world_rules(const world_rules &r) {
       if (!std::isfinite(v))
         return at + ": param '" + name + "' must be finite";
     }
+    if (!(controller_walk_speed(c) >= 0.0 && controller_run_speed(c) >= 0.0))
+      return at + ": walk_speed and run_speed must be >= 0";
     if (c.kernel == "walker" && c.version == 2) {
       const avatar_swim w = avatar_swim_of(c.params);
       for (const double v :
@@ -1097,6 +1436,11 @@ std::string check_world_rules(const world_rules &r) {
         return at + ": humanoid@1's max_wz must be from 0 to 1 rad/s";
       if (!(h.k_yaw > 0.0))
         return at + ": humanoid@1's k_yaw must be above 0";
+      if (h.walk_policy < 0)
+        return at + ": humanoid@1's walk_policy must be 0 (unitree_rl_gym's), 1 (rough ground) "
+                    "or 2 (rough ground, swinging its arms)";
+      if (!(h.get_up >= 0.0 && h.get_up <= 600.0))
+        return at + ": humanoid@1's get_up must be from 0 to 600 s";
     }
   }
 
@@ -1187,32 +1531,58 @@ std::string check_world_rules(const world_rules &r) {
              "', which is neither a vehicle vehicles: offers nor avatar or an avatar archetype";
   }
 
-  const avatar_policy &p = r.policy;
-  if (!finite_nonnegative(p.max_speed))
-    return "policy: max_speed must be zero or more";
-  const avatar_energy_policy &e = p.energy;
-  for (const auto &[name, v] :
-       std::initializer_list<std::pair<const char *, double>>{{"force_max", e.force_max},
-                                                              {"power_max", e.power_max},
-                                                              {"power_rest", e.power_rest},
-                                                              {"reserve_max", e.reserve_max},
-                                                              {"transport_cost", e.transport_cost}})
-    if (!finite_nonnegative(v))
-      return std::string("policy: energy: ") + name + " must be zero or more";
-  if (!(e.recover_fraction >= 0.0 && e.recover_fraction <= 1.0))
-    return "policy: energy: recover_fraction must be from 0 to 1";
+  if (std::string e = check_policy(r.policy, "policy:"); !e.empty())
+    return e;
+  // Each controller's own, as its avatars have it.
+  for (const avatar_controller &c : r.controllers)
+    if (std::string e = check_policy(r.policy_of(c), "controller '" + c.id + "': policy:");
+        !e.empty())
+      return e;
+
+  for (std::size_t i = 0; i < r.person_starts.size(); ++i) {
+    const person_start &s = r.person_starts[i];
+    const std::string at = "avatars: start: [" + std::to_string(i) + "]";
+    const avatar_archetype *a = nullptr;
+    if (!s.archetype.empty()) {
+      a = r.find_avatar(s.archetype);
+      if (!a)
+        return at + " names archetype '" + s.archetype + "', which archetypes: does not define";
+      if (!a->vehicle.empty())
+        return at + " names archetype '" + s.archetype + "', which is a vehicle; a person walks";
+    }
+    if (s.driver != "nav@1" && s.driver != "none")
+      return at + " driver: '" + s.driver + "' is not one (nav@1, none)";
+    if (s.count < 1 || s.count > kMaxPersonStartCount)
+      return at + " count: must be from 1 to " + std::to_string(kMaxPersonStartCount);
+    // Its controller's max_speed: the room's, unless that controller sets its own.
+    const double max_speed = r.policy_of(a ? *a : r.avatar()).max_speed;
+    if (!finite_positive(s.speed) || s.speed > max_speed)
+      return at + " speed: must be above 0 and at most the policy's max_speed (" +
+             num_text(max_speed) + " m/s)";
+    if (!finite_positive(s.reach))
+      return at + " reach: must be positive";
+    if (!std::isfinite(s.x) || !std::isfinite(s.y) || !std::isfinite(s.heading) ||
+        !std::isfinite(s.gx) || !std::isfinite(s.gy))
+      return at + " at:, heading: and goal: must be finite";
+    for (const std::array<double, 2> &q : s.route)
+      if (!std::isfinite(q[0]) || !std::isfinite(q[1]))
+        return at + " route: its points must be finite";
+    if (s.has_goal && !s.route.empty())
+      return at + " names a goal: and a route:";
+  }
   return std::string();
 }
 
-std::string parse_world_block(const Value &content, world_rules &rules,
-                              std::vector<std::string> *warnings) {
+namespace {
+std::string world_block(const Value &content, world_rules &rules,
+                        std::vector<std::string> *warnings, bool amend) {
   if (content.is_scalar() && content.empty())
     return std::string(); // a bare `world:`
   if (!content.is_map())
     return "world: expects a map (avatars:, controllers:, vehicles:, spawns:)";
   // Controllers first: an archetype names them.
   if (const Value *c = content.find("controllers"))
-    if (std::string e = parse_controllers(*c, rules.controllers, warnings); !e.empty())
+    if (std::string e = parse_controllers(*c, rules.controllers, warnings, amend); !e.empty())
       return e;
   for (const auto &[key, v] : content.entries) {
     if (key == "controllers")
@@ -1234,13 +1604,19 @@ std::string parse_world_block(const Value &content, world_rules &rules,
       continue;
     }
     if (!v.is_map())
-      return "world: avatars: expects a map (archetypes:, policy:)";
+      return "world: avatars: expects a map (archetypes:, policy:, shared_reserve:, start:)";
     for (const auto &[akey, av] : v.entries) {
       if (akey == "archetypes") {
         if (std::string e = parse_archetypes(av, rules.archetypes, warnings); !e.empty())
           return e;
+      } else if (akey == "start") {
+        if (std::string e = parse_person_starts(av, rules.person_starts, warnings); !e.empty())
+          return e;
       } else if (akey == "policy") {
         if (std::string e = parse_policy(av, rules.policy, warnings); !e.empty())
+          return e;
+      } else if (akey == "shared_reserve") {
+        if (std::string e = parse_shared_reserve(av, rules.shared_reserve, warnings); !e.empty())
           return e;
       } else if (akey == "catalog") {
         warn(warnings, "world: avatars: catalog: is not read yet; the relay seeds its default "
@@ -1253,6 +1629,17 @@ std::string parse_world_block(const Value &content, world_rules &rules,
   if (std::string e = check_world_rules(rules); !e.empty())
     return "world: " + e;
   return std::string();
+}
+} // namespace
+
+std::string parse_world_block(const Value &content, world_rules &rules,
+                              std::vector<std::string> *warnings) {
+  return world_block(content, rules, warnings, false);
+}
+
+std::string amend_world_block(const Value &content, world_rules &rules,
+                              std::vector<std::string> *warnings) {
+  return world_block(content, rules, warnings, true);
 }
 
 void register_world_block(cvc::app &app) {

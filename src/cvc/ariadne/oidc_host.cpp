@@ -1403,7 +1403,7 @@ std::string string_option(const se::value_t &v, const char *verb, const std::str
 }
 
 bool bool_option(const se::value_t &v, const char *verb, const std::string &key) {
-  if (std::holds_alternative<std::monostate>(v.v)) // #f reads as nil
+  if (std::holds_alternative<std::monostate>(v.v)) // nil: not given
     return false;
   const bool *b = std::get_if<bool>(&v.v);
   if (!b)

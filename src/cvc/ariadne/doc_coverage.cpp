@@ -131,9 +131,22 @@ se::source_origin doc_coverage::origin_locked(const std::string &file, std::uint
   const std::vector<std::size_t> &starts = _lines[file];
   if (!text || line == 0 || column == 0 || line > starts.size())
     return o;
-  const std::size_t at = starts[line - 1] + (column - 1);
+  if (const auto it = _clew.find({file, line, column}); it != _clew.end())
+    o.remap = it->second;
+  std::size_t at = starts[line - 1] + (column - 1);
   if (at >= text->size())
     return o;
+  // A tag (`!clew`) comes before the style's indicator, on the same line.
+  if ((*text)[at] == '!') {
+    while (at < text->size() && (*text)[at] != ' ' && (*text)[at] != '\n')
+      ++at;
+    while (at < text->size() && (*text)[at] == ' ')
+      ++at;
+    if (at >= text->size())
+      return o;
+    column = static_cast<std::uint32_t>(at - starts[line - 1]) + 1;
+    o.column = column;
+  }
   switch ((*text)[at]) {
   case '"':
     o.style = se::source_style::double_quoted;
@@ -163,6 +176,14 @@ se::source_origin doc_coverage::origin_locked(const std::string &file, std::uint
   default:
     return o;
   }
+}
+
+void doc_coverage::written_in_clew(std::string_view file, std::uint32_t line, std::uint32_t column,
+                                   std::vector<se::text_remap> remap) {
+  if (file.empty())
+    return;
+  std::lock_guard<std::mutex> lock(_mutex);
+  _clew[{normal_file(file), line, column}] = std::move(remap);
 }
 
 se::source_origin doc_coverage::scalar_origin(std::string_view file, std::uint32_t line,
@@ -217,8 +238,25 @@ std::uint32_t doc_coverage::function_form(std::string_view file, std::uint32_t l
   const std::uint32_t origin = parsed(o.file, at.line, at.column, doc_element_kind::function);
   if (_dsl) {
     se::source_origin fo = o;
-    fo.line = at.line;
-    fo.column = at.column;
+    if (o.remap.empty()) {
+      fo.line = at.line;
+      fo.column = at.column;
+    } else {
+      // Written in clew: the form's text is the scalar's from its start, so its lists' places in
+      // it are the scalar's less the form's start; where they are written is unchanged.
+      fo.remap.clear();
+      const auto last =
+          text_line + 1 + static_cast<std::uint32_t>(std::count(form.begin(), form.end(), '\n'));
+      for (const se::text_remap &r : o.remap) {
+        if (r.run_line < text_line + 1 || r.run_line > last ||
+            (r.run_line == text_line + 1 && r.run_column <= text_column))
+          continue;
+        se::text_remap in = r;
+        in.run_line = r.run_line - text_line;
+        in.run_column = r.run_line == text_line + 1 ? r.run_column - text_column : r.run_column;
+        fo.remap.push_back(in);
+      }
+    }
     _dsl->add_text(form, _dsl->add_origin(fo));
   }
   return origin;
@@ -387,7 +425,8 @@ std::uint64_t doc_coverage::anonymous() const {
   return _anonymous;
 }
 
-// A line per origin: file, line, column, style and key path, tab-separated.
+// A line per origin: file, line, column, style, key path and remap, tab-separated. The remap is
+// a ';' after each list's four numbers, ',' between them (empty: none).
 std::string doc_coverage::origins_text(std::string_view text) const {
   std::string out;
   if (!_dsl)
@@ -395,7 +434,11 @@ std::string doc_coverage::origins_text(std::string_view text) const {
   for (const se::coverage_registry::origin_id id : program_origins(text)) {
     const se::source_origin o = _dsl->origin(id);
     out += o.file + '\t' + std::to_string(o.line) + '\t' + std::to_string(o.column) + '\t' +
-           std::to_string(static_cast<int>(o.style)) + '\t' + o.key_path + '\n';
+           std::to_string(static_cast<int>(o.style)) + '\t' + o.key_path + '\t';
+    for (const se::text_remap &r : o.remap)
+      out += std::to_string(r.run_line) + ',' + std::to_string(r.run_column) + ',' +
+             std::to_string(r.line) + ',' + std::to_string(r.column) + ';';
+    out += '\n';
   }
   return out;
 }
@@ -407,7 +450,7 @@ void doc_coverage::add_origins_text(std::string_view text, std::string_view orig
     const std::size_t nl = origins.find('\n');
     std::string_view line = origins.substr(0, nl);
     origins = nl == std::string_view::npos ? std::string_view() : origins.substr(nl + 1);
-    std::string_view part[5];
+    std::string_view part[6];
     for (std::string_view &f : part) {
       const std::size_t tab = line.find('\t');
       f = line.substr(0, tab);
@@ -424,6 +467,20 @@ void doc_coverage::add_origins_text(std::string_view text, std::string_view orig
                   ? static_cast<se::source_style>(style)
                   : se::source_style::none;
     o.key_path.assign(part[4]);
+    for (std::string_view rest = part[5]; !rest.empty();) {
+      const std::size_t end = rest.find(';');
+      std::string entry(rest.substr(0, end));
+      rest = end == std::string_view::npos ? std::string_view() : rest.substr(end + 1);
+      unsigned long n[4] = {0, 0, 0, 0};
+      char *at = entry.data();
+      for (unsigned long &v : n) {
+        v = std::strtoul(at, &at, 10);
+        if (*at == ',')
+          ++at;
+      }
+      o.remap.push_back({static_cast<std::uint32_t>(n[0]), static_cast<std::uint32_t>(n[1]),
+                         static_cast<std::uint32_t>(n[2]), static_cast<std::uint32_t>(n[3])});
+    }
     _dsl->add_text(text, _dsl->add_origin(o));
   }
 }

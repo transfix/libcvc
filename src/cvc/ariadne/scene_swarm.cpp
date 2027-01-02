@@ -28,6 +28,7 @@
 #include <cvc/core/sim_tick.h>
 #include <cvc/core/thread_support.h>
 #include <cvc/core/world_clock.h>
+#include <cvc/geometry/geometry.h>
 #include <cvc/geometry/height_field.h>
 #include <cvc/nav/coef_mlp.h>
 #include <cvc/nav/coef_train.h>
@@ -41,6 +42,7 @@
 #include <future>
 #include <limits>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <utility>
@@ -461,6 +463,123 @@ swarm_city swarm_city_from_world(const cvc::world::world_geometry &w, int grid,
   return c;
 }
 
+// The synthetic city's blocks: each building (4-connected component) one height in
+// [1 - vary, 1 + vary] x `height` and a slight tint, only the faces open to the air.
+cvc::geometry swarm_city_walls(const swarm_city &c, double height, const double rgb0[3],
+                               double vary) {
+  cvc::geometry g;
+  const int rows = c.rows, cols = c.cols;
+  if (rows < 2 || cols < 2)
+    return g;
+  const double dx = c.span() / (cols - 1), dy = (c.max_y - c.min_y) / (rows - 1);
+  const auto at = [&](int r, int k) {
+    return r >= 0 && k >= 0 && r < rows && k < cols &&
+           c.occ[static_cast<std::size_t>(r) * cols + k] != 0;
+  };
+  std::vector<std::int32_t> comp(static_cast<std::size_t>(rows) * cols, -1);
+  std::vector<std::uint32_t> seed;
+  std::vector<std::uint32_t> stack;
+  for (int r = 0; r < rows; ++r)
+    for (int k = 0; k < cols; ++k) {
+      const std::size_t i = static_cast<std::size_t>(r) * cols + k;
+      if (!c.occ[i] || comp[i] >= 0)
+        continue;
+      const auto id = static_cast<std::int32_t>(seed.size());
+      seed.push_back(static_cast<std::uint32_t>(i));
+      comp[i] = id;
+      stack.assign(1, static_cast<std::uint32_t>(i));
+      while (!stack.empty()) {
+        const std::uint32_t j = stack.back();
+        stack.pop_back();
+        const int jr = static_cast<int>(j) / cols, jc = static_cast<int>(j) % cols;
+        const int nb[4][2] = {{jr - 1, jc}, {jr + 1, jc}, {jr, jc - 1}, {jr, jc + 1}};
+        for (const auto &b : nb)
+          if (at(b[0], b[1])) {
+            const std::size_t q = static_cast<std::size_t>(b[0]) * cols + b[1];
+            if (comp[q] < 0) {
+              comp[q] = id;
+              stack.push_back(static_cast<std::uint32_t>(q));
+            }
+          }
+      }
+    }
+  const auto hash01 = [](std::uint32_t x) {
+    x ^= x >> 16;
+    x *= 0x7feb352dU;
+    x ^= x >> 15;
+    x *= 0x846ca68bU;
+    x ^= x >> 16;
+    return (x & 0xffffffU) / static_cast<double>(0x1000000U);
+  };
+  const auto quad = [&](const double p0[3], const double p1[3], const double p2[3],
+                        const double p3[3], const double rgb[3]) {
+    const auto base = static_cast<cvc::geometry::index_t>(g.points().size());
+    for (const double *p : {p0, p1, p2, p3}) {
+      g.points().push_back({p[0], p[1], p[2]});
+      g.colors().push_back({rgb[0], rgb[1], rgb[2]});
+    }
+    g.tris().push_back({base, base + 1, base + 2});
+    g.tris().push_back({base, base + 2, base + 3});
+  };
+  for (int r = 0; r < rows; ++r) {
+    const double yc = c.min_y + r * dy;
+    for (int k = 0; k < cols; ++k) {
+      const std::size_t i = static_cast<std::size_t>(r) * cols + k;
+      if (!c.occ[i])
+        continue;
+      const double xc = c.min_x + k * dx;
+      const double x0 = xc - 0.5 * dx, x1 = xc + 0.5 * dx, y0 = yc - 0.5 * dy, y1 = yc + 0.5 * dy;
+      double h = height, rgb[3] = {rgb0[0], rgb0[1], rgb0[2]};
+      if (vary > 0.0 && comp[i] >= 0) {
+        h = height * (1.0 - vary + 2.0 * vary * hash01(seed[comp[i]]));
+        const double tint = 0.9 + 0.2 * hash01(seed[comp[i]] * 2654435761U);
+        for (double &v : rgb)
+          v = std::min(1.0, v * tint);
+      }
+      const double t0[3] = {x0, y0, h}, t1[3] = {x1, y0, h}, t2[3] = {x1, y1, h},
+                   t3[3] = {x0, y1, h};
+      quad(t0, t1, t2, t3, rgb);
+      if (!at(r, k - 1)) {
+        const double a[3] = {x0, y0, 0}, b[3] = {x0, y0, h}, e[3] = {x0, y1, h}, f[3] = {x0, y1, 0};
+        quad(a, b, e, f, rgb);
+      }
+      if (!at(r, k + 1)) {
+        const double a[3] = {x1, y0, 0}, b[3] = {x1, y1, 0}, e[3] = {x1, y1, h}, f[3] = {x1, y0, h};
+        quad(a, b, e, f, rgb);
+      }
+      if (!at(r - 1, k)) {
+        const double a[3] = {x0, y0, 0}, b[3] = {x1, y0, 0}, e[3] = {x1, y0, h}, f[3] = {x0, y0, h};
+        quad(a, b, e, f, rgb);
+      }
+      if (!at(r + 1, k)) {
+        const double a[3] = {x0, y1, 0}, b[3] = {x0, y1, h}, e[3] = {x1, y1, h}, f[3] = {x1, y1, 0};
+        quad(a, b, e, f, rgb);
+      }
+    }
+  }
+  return g;
+}
+
+// A flat quad under the city's cells at z (each cell centred on its grid point, so the quad is
+// half a cell wider than the bounds all round), UVs over it: a texel column per cell lies under
+// that cell (the fog texture's).
+cvc::geometry swarm_city_ground(const swarm_city &c, double z, const double rgb[3]) {
+  cvc::geometry g;
+  const double hx = c.cols > 1 ? 0.5 * c.span() / (c.cols - 1) : 0.0;
+  const double hy = c.rows > 1 ? 0.5 * (c.max_y - c.min_y) / (c.rows - 1) : 0.0;
+  const double x0 = c.min_x - hx, x1 = c.max_x + hx, y0 = c.min_y - hy, y1 = c.max_y + hy;
+  const double corner[4][2] = {{x0, y0}, {x1, y0}, {x1, y1}, {x0, y1}};
+  const double uv[4][2] = {{0, 0}, {1, 0}, {1, 1}, {0, 1}};
+  for (int k = 0; k < 4; ++k) {
+    g.points().push_back({corner[k][0], corner[k][1], z});
+    g.colors().push_back({rgb[0], rgb[1], rgb[2]});
+    g.uvs().push_back({uv[k][0], uv[k][1]});
+  }
+  g.tris().push_back({0, 1, 2});
+  g.tris().push_back({0, 2, 3});
+  return g;
+}
+
 swarm_city arena_swarm_city(const swarm_arena &a, int grid) {
   swarm_city c;
   const double w = a.max_x - a.min_x, h = a.max_y - a.min_y;
@@ -502,7 +621,9 @@ struct SceneSwarm::impl {
   cvc::nav::coef_mlp model;
   std::string policy; // what drives: "trained (<path>)" or "built-in"
 
-  cvc::physics::plant_host plant;
+  // On the clock's quantum (plant_options): built again in install() when the scene's rate moved.
+  std::unique_ptr<cvc::physics::plant_host> plant;
+  double plant_quantum = 0.0;
   std::unique_ptr<cvc::nav::sim_world> world; // one object for the run: rebuilds move into it
   std::unique_ptr<cvc::nav::sim_thread> thread;
   cvc::clock_follower follower; // without a worker
@@ -554,16 +675,26 @@ struct SceneSwarm::impl {
   long frames = 0;
 
   impl(cvc::app &a, std::string k, swarm_spec s)
-      : app(a), keys(std::move(k)), spec(std::move(s)), ts(cvc::nav::city_scene(spec.grid)),
-        plant(plant_options()) {
+      : app(a), keys(std::move(k)), spec(std::move(s)), ts(cvc::nav::city_scene(spec.grid)) {
     routing = spec.route == "belief";
     load_policy();
-    // The navigator's step is 7 quanta of the suite quantum on the scene's clock (cvc/core/
-    // sim_tick.h), as the world's vehicles have it; a clock that has already ticked keeps its own,
-    // and sim_thread refuses a step that is not a whole number of its quanta. The scene's clock is
-    // the one at or above its keys: a mounted scene's own in the shell, else the app's.
-    cvc::adopt_sim_clock(clock());
+    // The navigator's step is whole quanta of the scene's clock nearest the policies' 0.06 s (cvc/
+    // core/sim_tick.h: 7 at 120 Hz, 4 at 60), as the world's vehicles have it. A clock on a world's
+    // rate keeps it (a scene's clock: hz, ARIADNE_WORLDS.md section 18.9), one that has ticked
+    // keeps its own, and any other is put on the suite's 1/120 s. The scene's clock is the one at
+    // or above its keys: a mounted scene's own in the shell, else the app's.
+    cvc::adopt_sim_clock(clock(), rate_quantum(clock().fixed_dt()));
+    plant_quantum = clock().fixed_dt();
+    plant = std::make_unique<cvc::physics::plant_host>(plant_options(plant_quantum));
     seed_keys();
+  }
+
+  // QUANTUM when it is a world's rate's (sim_rate_valid), else the suite's.
+  static double rate_quantum(double quantum) {
+    const double hz = quantum > 0.0 ? std::round(1.0 / quantum) : 0.0;
+    return cvc::sim_rate_valid(hz) && std::fabs(cvc::sim_quantum(hz) - quantum) < 1e-12
+               ? quantum
+               : cvc::kSimQuantum;
   }
 
   // The clock of the scene its keys are under (cvc/core/scene_clocks.h): a mounted scene's own,
@@ -580,9 +711,9 @@ struct SceneSwarm::impl {
     thread.reset();
   }
 
-  static cvc::physics::plant_host_options plant_options() {
+  static cvc::physics::plant_host_options plant_options(double quantum) {
     cvc::physics::plant_host_options o;
-    o.world.fixed_dt = cvc::kSimQuantum; // the navigator's tick (cvc::kSimTick) is whole steps
+    o.world.fixed_dt = quantum; // the navigator's tick (cvc::sim_tick) is whole steps
 #if !defined(__EMSCRIPTEN__)
     const unsigned hw = std::thread::hardware_concurrency();
     o.world.threads = hw > 2 ? static_cast<int>(std::min(3u, hw - 2)) : 0;
@@ -666,7 +797,9 @@ struct SceneSwarm::impl {
     // The trainer's vehicle: the coef_mlp's normalized constants stay physical at its metric.
     cfg.veh.rr = ts.rr;
     cfg.veh.d_hat = ts.d_hat;
-    cfg.veh.dt = static_cast<float>(cvc::kSimTick); // the hosts' one tick, not the trainer's 0.06 s
+    // The hosts' one tick at the scene's rate (7/120 s at 120 Hz, 4/60 at 60), not the trainer's
+    // 0.06 s.
+    cfg.veh.dt = static_cast<float>(cvc::sim_tick(cvc::scene_clock(app, keys).fixed_dt()));
     cfg.veh.vmax = ts.vmax;
     cfg.freeze_sense = !r.fog;
     cfg.reach_tol = static_cast<float>(spec.reach);
@@ -785,7 +918,7 @@ struct SceneSwarm::impl {
     }
     if (world) {
       try {
-        plant.use(*world, "kinematic"); // off the old plant before its world goes
+        plant->use(*world, "kinematic"); // off the old plant before its world goes
       } catch (const std::exception &) {
       }
       *world = std::move(*nw);
@@ -793,13 +926,19 @@ struct SceneSwarm::impl {
       world = std::move(nw);
     }
     world->set_thread_pool(&app.computePool()); // a move clears it
+    // The plant's world on the clock's quantum now (the scene's rate may have moved).
+    const double q = clock().fixed_dt();
+    if (std::fabs(q - plant_quantum) > 1e-15) {
+      plant_quantum = q;
+      plant = std::make_unique<cvc::physics::plant_host>(plant_options(q));
+    }
     try {
-      plant.use(*world, building_req.plant);
+      plant->use(*world, building_req.plant);
     } catch (const std::exception &e) {
       std::fprintf(stderr, "nav_swarm: plant %s: %s; on the kinematic bicycle\n",
                    building_req.plant.c_str(), e.what());
       try {
-        plant.use(*world, "kinematic");
+        plant->use(*world, "kinematic");
       } catch (const std::exception &) {
       }
     }
@@ -1002,7 +1141,7 @@ struct SceneSwarm::impl {
   void publish_build() {
     write(app, key("stats.agents"), world ? world->size() : 0);
     write(app, key("stats.planes"), world ? world->planes() : 0);
-    write(app, key("stats.driving"), plant.driving());
+    write(app, key("stats.driving"), plant->driving());
     write(app, key("stats.city"), city.name);
     write(app, key("stats.ready"), built ? 1 : 0);
     write(app, key("stats.building"), 0);
@@ -1026,7 +1165,7 @@ struct SceneSwarm::impl {
 
   void publish_status() {
     const int n = world ? world->size() : 0;
-    const std::string driving = plant.driving();
+    const std::string driving = plant->driving();
     char st[256];
     // "800 agents", or "60 vehicles · 6 convoys" with groups: (the drive's line).
     std::string noun = spec.noun;

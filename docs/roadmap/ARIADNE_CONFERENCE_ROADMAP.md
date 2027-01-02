@@ -695,6 +695,7 @@ false)` is the old drain-and-publish exactly); arisrv and arigl turn them on.
 | `--admission-hold-ms N` | 2000 (only with an AOI) | hold a joiner's bootstrap for its filter, at most N ms; 0 = off (the admit snapshot goes out unfiltered, before Hello) |
 | `--leave-grace-s N` | the `--doc`'s `server: leave_grace_s:`, else 300 | remove a departed participant's subtree from the room tree once it has been away N s without joining again (`room_departures`), connected or not; 0 = as its connection ends. Not an S7 switch |
 | `--idle-timeout-s N` | 10 | close a connection (gRPC or WebSocket) that has sent nothing for N s, as a dropped one closes, so its participant departs (`state_transport::reap_idle`); 0 = never. Not an S7 switch |
+| `--idle-quiet-max-s N` | 120 | the most quiet a WebSocket client may ask for (`Ping.quiet_ms`: a browser page while its tab is hidden), honoured in place of `--idle-timeout-s` when longer (`state_transport_ws::set_max_quiet`); 0 = no ask is honoured. Not an S7 switch |
 | `--scene default\|large` | default | the room's world, `cvc://worlds/<name>.ari` (a `--doc` with a `scene:` is the world instead, WD1); not an S7 switch (honoured under `--s7 off`) |
 | `--bind-writes on\|off` | on | bound writes (below): each client writes only its own participant, as itself; off takes any client's writes. Not an S7 switch |
 | `--room-token-file PATH` / `CVC_ARISRV_ROOM_TOKEN` | unset (an open room) | admit only clients that present the room token (§5f). Not an S7 switch |
@@ -894,6 +895,14 @@ reconcile-correction sum varies two-fold between identical runs, so it says noth
     closing (a crash behind NAT, a suspended phone) departs like one that closed. arigl and
     `relay_session` do the same for their link to the relay, so they dial again; a browser page
     too (arigl-web closes and deletes the silent socket).
+  - **Hidden browser pages** (libcvc 4.0.24). A browser may hold a background tab's main thread
+    for seconds, and with it the page's answers to the relay's probes (4 to 9 s late in Chrome,
+    in bursts), so a hidden page fell 10 s silent and was reaped. A hidden page now asks for quiet
+    on its probes (`Ping.quiet_ms`, an hour), and the WebSocket transport honours the latest ask
+    up to `--idle-quiet-max-s` (120 s). The page's own reaper waits an hour while it is hidden
+    and for 10 s after it is shown, and judges nothing on a frame the browser held for more than
+    2.5 s. A hidden page's frames also wake on its relay's messages, so its document runs on when
+    Chrome holds its timers to one wake a minute (ARIADNE.md §9.8.3).
   - **Scene objects, lights, avatar options and world entities** the relay drops are removed
     from the tree (a delete each), not marked `present = 0`; a revisioned section removes an
     entry with `section_writer::remove`, before the revision that covers it.
@@ -1224,13 +1233,17 @@ chosen so each part can later come from the user without changing who decides.
   - a push of at most `force_max` (840 N), so a heavier body accelerates more slowly;
   - at most `power_max` (1.2 kW);
   - a reserve of `reserve_max` (30 kJ) that refills at `power_rest` (300 W) less what is being
-    spent.
+    spent. Since 2026-12-22 the reserve is each avatar's battery, refilled from the room's shared
+    reserve at a rate by what it is doing (ARIADNE_WORLDS.md section 18.13).
 - **What it costs:**
   - the positive work the controller does on the body;
-  - plus carrying its weight along at `transport_cost` x m g |v| (0.2, a walking human's cost of
-    transport).
-- **What that buys:** a 70 kg walker sustains about 2.2 m/s on resting power and walks at the 4 m/s
-  limit for about two minutes on its reserve.
+  - plus carrying its weight along at c x m g |v|. c is `transport_cost` (0.2, a walking human's
+    cost of transport) up to the controller's `walk_speed`, rising in a straight line to `run_cost`
+    (0.4, a running human's) at its `run_speed`, which the run key asks (2026-12-20).
+- **What that buys:** a 70 kg walker sustains about 2.1 m/s on resting power, walks at 2 m/s for
+  275 W (137 J a metre), and runs at 4 m/s for 1.1 kW (275 J a metre) for about 37 s (150 m) on a
+  full reserve. Before the run's price (2026-12-20), 4 m/s cost walking's 549 W and lasted about
+  two minutes.
 - **When the reserve is empty** (server policy):
   - `rest`: resting power only;
   - `stop`: no speeding up until a quarter has refilled.

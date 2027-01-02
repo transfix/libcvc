@@ -30,12 +30,16 @@ struct print_options {
   bool strict = true;
   /// Stop with std::length_error once the text passes this many bytes. 0: no limit.
   std::size_t max_bytes = 0;
+  /// Write a symbol named `{name}`, a template's placeholder that the reader kept
+  /// (parse_options::placeholders), as it is, though it reads back as that symbol only with that
+  /// option. convert_source and clew_to_sexp set it.
+  bool placeholders = false;
 };
 
 /// `form` as text that parse() with `opts.dialect` reads back as `form`, with no newline at the
 /// end. `(quote x)` is written `'x`, and `(ref "p")` `@p`. A string is written with escapes
 /// (`\n`, `\t`, `\r`, `\0`, `\"`, `\\`, `\xNN` for other control bytes), and a float always
-/// reads back as a float (`2.0`, not `2`). `#f` reads back as nil, as the reader reads every `#f`.
+/// reads back as a float (`2.0`, not `2`). `#f` reads back as the bool false.
 /// Comments aren't values, so a printed script has none.
 std::string print_source(const value_t &form, const print_options &opts = {});
 
@@ -45,6 +49,36 @@ std::string print_script(const std::vector<value_t> &forms, const print_options 
 
 /// print_source(form) in clew, `width` columns wide.
 std::string to_clew(const value_t &form, std::size_t width = 96);
+
+struct text_remap; // coverage.h
+
+/// A clew text (docs/CLEW.md) as the s-expressions it reads into: print_script's text, each form
+/// starting a line, with each literal and each template placeholder (`{i}`,
+/// parse_options::placeholders) written as it is in `clew` (convert_source). A clew error is the
+/// parse_error the reader throws, at its place in `clew`. With `remap`, also where each list of
+/// the result starts in it and in `clew` (sorted as source_origin::remap keeps it), and where the
+/// result's first form is written, so coverage can key what runs as the result where it is written.
+std::string clew_to_sexp(const std::string &clew, std::vector<text_remap> *remap = nullptr);
+
+/// `text`, read as `from`, written as `to.dialect` with its comments kept: a converter for source
+/// files, where print_script is for code. Each `;` comment goes back where it was among the
+/// forms: on a line of its own before the same form, element or block line, or at the end of the
+/// line of the one it followed. A run of blank lines between two lines is kept as one. Layout is
+/// the printer's, so a list with a comment inside it is written over several lines. Each literal is
+/// written as it was: a number as its digits were (`0xFF`, `0o17`, `1.50`, `1e3`), `#t` or `true`,
+/// `#f`, `false` or `nil`, and a string or byte string with its escapes. A template's placeholder
+/// that stands alone stays `{name}` (parse_options::placeholders). Only a path's text is the
+/// path's: `(ref "a.b")` is written `@a.b`, as print_source writes it. Converting
+/// the result back gives the forms and comments again (the round trip is tested in both
+/// directions over the corpus and every `.ari` DSL text).
+/// The result is checked before it is returned: it must read back, in `to.dialect`, as the same
+/// forms with the same comments in the same order, and each literal written as it was.
+/// @throws parse_error when `text` doesn't read as `from`.
+/// @throws std::invalid_argument for a value print_source refuses (`to.strict` is used).
+/// @throws std::runtime_error when the result fails that check, for a comment the layout can't
+/// hold: one more than 64 blocks deep, say.
+std::string convert_source(const std::string &text, text_dialect from,
+                           const print_options &to = {});
 
 } // namespace cvc::state_exec
 

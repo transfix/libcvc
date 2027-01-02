@@ -585,6 +585,102 @@ TEST_F(StateDeepTree, JsonLoadsWhatReadJsonLoads) {
 // Each reader holds its writes' pins itself, so readers for two apps stepped in turn on one thread,
 // in both orders, and readers for several apps on threads at once each load their own document
 // into their own app.
+// A typed value's type name goes in the document's last ".types" entry, by type, and loading the
+// document gives the value that type again; text needs no entry. Readers that don't know the
+// entry (boost's read_json with ptree(pt), as libcvc read before) skip it, since all its values
+// are empty, and load every value as text.
+TEST_F(StateDeepTree, JsonKeepsTypeNames) {
+  cvc::state &top = root("typed");
+  top("n").valueWithType("5", "int");
+  top("x").value("text");
+  top("x.y").valueWithType("2.5", "double");
+  top("x.z").valueWithType("7", "int");
+  top("flag").valueWithType("1", "bool");
+  top("empty").valueWithType("", "int"); // no value, so no type to keep
+  const char *text = "text";
+  root("pointer").value(text);
+  EXPECT_EQ(top("x").valueTypeName(), "std::string") << "a string literal is text";
+  EXPECT_EQ(root("pointer").valueTypeName(), "std::string") << "so is a char pointer";
+  const std::string doc = top.json();
+  EXPECT_EQ(doc, "{\n"
+                 "    \"empty\": \"\",\n"
+                 "    \"flag\": \"1\",\n"
+                 "    \"n\": \"5\",\n"
+                 "    \"x\": \"text\",\n"
+                 "    \"x.y\": \"2.5\",\n"
+                 "    \"x.z\": \"7\",\n"
+                 "    \".types\": {\n"
+                 "        \"bool\": {\n"
+                 "            \"flag\": \"\"\n"
+                 "        },\n"
+                 "        \"double\": {\n"
+                 "            \"x.y\": \"\"\n"
+                 "        },\n"
+                 "        \"int\": {\n"
+                 "            \"n\": \"\",\n"
+                 "            \"x.z\": \"\"\n"
+                 "        }\n"
+                 "    }\n"
+                 "}\n");
+  // A slice at a time, the same text.
+  cvc::state_json_writer w(top);
+  while (!w.step(1)) {
+  }
+  EXPECT_EQ(w.text(), doc);
+
+  const std::vector<std::pair<std::string, std::string>> values{
+      {"", ""}, {"flag", "1"}, {"n", "5"}, {"x", "text"}, {"x.y", "2.5"}, {"x.z", "7"}};
+  const auto types = [](cvc::state &n) {
+    return std::vector<std::string>{n("flag").valueTypeName(), n("n").valueTypeName(),
+                                    n("x").valueTypeName(), n("x.y").valueTypeName(),
+                                    n("x.z").valueTypeName()};
+  };
+  const std::vector<std::string> typed{"bool", "int", "std::string", "double", "int"};
+  // Loaded, each value has its type again, and the entry made no node.
+  cvc::state &copy = root("copy");
+  copy.json(doc);
+  EXPECT_EQ(types(copy), typed);
+  EXPECT_EQ(tree_values(copy), values);
+  // A value read in slices of one, the same.
+  cvc::state &sliced = root("sliced");
+  cvc::state_json_reader r(sliced, doc);
+  while (!r.step(1)) {
+  }
+  EXPECT_EQ(types(sliced), typed);
+  EXPECT_EQ(tree_values(sliced), values);
+  // An older reader: the same values, as text, and nothing for the entry.
+  cvc::state &old = root("old");
+  boost_load(old, doc);
+  EXPECT_EQ(tree_values(old), values);
+  EXPECT_EQ(types(old), std::vector<std::string>(5, "std::string"));
+  // A document without the entry loads as text, as before.
+  cvc::state &plain = root("plain");
+  plain.json(R"({"n": "5"})");
+  EXPECT_EQ(plain("n").valueTypeName(), "std::string");
+  // The entry may come first: the reader reads it before it sets anything. A type for a path the
+  // document has no value for, and one inside an array or below the top level, sets nothing.
+  cvc::state &first = root("first");
+  first.json(R"({".types": {"int": {"n": "", "gone": ""}, "x": ["int"]}, "n": "5",)"
+             R"( "o": {".types": {"int": {"k": ""}}, "k": "3"}})");
+  EXPECT_EQ(first("n").valueTypeName(), "int");
+  EXPECT_EQ(first("k").valueTypeName(), "std::string");
+  EXPECT_EQ(first.findDescendant("gone"), nullptr);
+  EXPECT_EQ(first.findDescendant(".types"), nullptr);
+  // A load over a typed node retypes it as the document says: text when the document has no type.
+  copy("n").valueWithType("9", "int");
+  copy.json(R"({"n": "5"})");
+  EXPECT_EQ(copy("n").valueTypeName(), "std::string");
+
+  // save() and restore() write and read the same document.
+  cvc_test::TempFiles files;
+  const std::string file = files.add("state_json_types.json").string();
+  top.save(file);
+  cvc::state &restored = root("restored");
+  restored.restore(file);
+  EXPECT_EQ(types(restored), typed);
+  EXPECT_EQ(tree_values(restored), values);
+}
+
 TEST_F(StateDeepTree, JsonReadersOfSeveralAppsInterleave) {
   // A value is set at its own key (relative to the target): objects only nest.
   const auto doc_for = [](int i) {

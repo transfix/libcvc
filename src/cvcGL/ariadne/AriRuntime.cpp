@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>                              // std::getenv: CVC_ARIGL_LOD
 #include <cvc/ariadne/ariadne.h>                // Runtime::document_scope()
 #include <cvc/ariadne/bind.h>                   // sync_scene_visibility
 #include <cvc/ariadne/holon.h>                  // kMujocoMenagerieProperty
@@ -20,8 +21,10 @@
 #include <cvc/gl/CameraController.h> // cam.update / frameBounds
 #include <cvc/gl/GeometryNode.h>     // GeometryNode (gl-bind-stream target)
 #include <cvc/gl/ImGuiOverlay.h>     // overlay draw callback
+#include <cvc/gl/LodPyramidCache.h>  // a document's lod: true meshes' ladders
 #include <cvc/gl/SceneGraph.h>       // scene().computeGraphicsBounds()/appContext()/prefix
 #include <cvc/gl/SceneRenderer.h>    // view.render()/processUIEvents()/renderer()/windowClosed()
+#include <cvc/gl/SdlGamepad.h>       // set_gamepad: its readings, for the document
 #include <cvc/gl/Viewport.h>         // a scenes: entry's own viewport
 #include <cvc/gl/ViewportManager.h>  // ... added beside the main one
 #include <cvc/gl/ariadne/AriRuntime.h>
@@ -33,9 +36,11 @@
 #include <cvc/gl/ariadne/stream_node.h>            // register_stream_node_type: type: stream
 #include <cvc/gl/ariadne/stream_texture_binding.h> // StreamTextureBinding (gl-bind-stream sink)
 #include <cvc/gl/ariadne/stream_verbs.h>     // StreamBindingSink / register_gl_stream_intrinsics
+#include <cvc/gl/ariadne/ui_theme_imgui.h>   // ui_page_look: the page's variables (5.3)
 #include <cvc/state/state.h>                 // cvc::state::instance: <prefix>.ariadne.scene
 #include <cvc/state/state_exec/intrinsics.h> // document_scope::slot
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -43,6 +48,9 @@
 #include <vector>
 #include <vtkRenderWindow.h> // (fullscreen ON): the window covers the screen
 #include <vtkRenderer.h>     // the scene background: a gradient reaches the renderer directly
+#if defined(CVC_ENABLE_SDL) && !defined(__EMSCRIPTEN__)
+#include <SDL3/SDL.h> // SDL_GetSystemTheme: the system's dark or light (ARIADNE_THEMES.md 5.2)
+#endif
 #ifdef __EMSCRIPTEN__
 #include <emscripten.h>
 #ifdef CVC_ENABLE_SDL
@@ -73,6 +81,29 @@ EM_JS(int, cvcgl_canvas_fullscreen, (const char *selector, int on), {
 });
 EM_JS(int, cvcgl_canvas_is_fullscreen, (), {
   return document.fullscreenElement || document.webkitFullscreenElement ? 1 : 0;
+});
+// docs/roadmap/ARIADNE_THEMES.md 5.3: the page's CSS variables ("--bg=#171a1f;--fg=...") and its
+// color-scheme, from the look.
+EM_JS(void, cvcgl_page_look, (const char *vars, const char *scheme), {
+  var root = typeof document !== 'undefined' ? document.documentElement : null;
+  if (!root)
+    return;
+  var list = UTF8ToString(vars).split(';');
+  for (var i = 0; i < list.length; i++) {
+    var eq = list[i].indexOf('=');
+    if (eq > 0)
+      root.style.setProperty(list[i].slice(0, eq), list[i].slice(eq + 1));
+  }
+  root.style.colorScheme = UTF8ToString(scheme);
+});
+// The system's dark or light, as the page's prefers-color-scheme has it: 1 dark, 2 light, 0 when
+// the browser cannot tell. The query is made once and read each frame (it follows the system).
+EM_JS(int, cvcgl_page_prefers_dark, (), {
+  if (typeof window === 'undefined' || !window.matchMedia)
+    return 0;
+  if (!Module.cvcglDarkQuery)
+    Module.cvcglDarkQuery = window.matchMedia('(prefers-color-scheme: dark)');
+  return Module.cvcglDarkQuery.matches ? 1 : 2;
 });
 // clang-format on
 #endif
@@ -241,6 +272,7 @@ public:
     RealizeOptions options;
     options.assets = &m->assets;
     options.count = [this](const std::string &expr) { return count(expr); };
+    lod_options(options);
     m->realized = realize_scene(*m->sg, scene, sub_prefix, warns, options);
     m->realized.clock.present = true; // every mounted scene has a world clock (4.4)
     // Its camera framed on its scene, and on its cameras: main, as the main view is for a
@@ -274,6 +306,7 @@ public:
       o.assets = &m->assets;
       o.count = [this](const std::string &expr) { return count(expr); };
       o.physics_key = "scenes." + sc.id + ".physics";
+      lod_options(o);
       s->realized = realize_scene(*s->sg, sc, sub_prefix, warns, o);
       s->realized.follow_clock = true; // the mount's scene drives the clock they share
       m->scenes.push_back(std::move(s));
@@ -334,6 +367,26 @@ public:
   void set_count_fn(CountFn count) override { count_ = std::move(count); }
   int count(const std::string &expr) const { return count_ ? count_(expr) : 0; }
 
+  // ARIADNE.md 5.4, Level of detail: a mesh node that says `lod: true` is a LodGraphicsNode
+  // ladder, its rungs styled as the node is (texture, shader and clip included), and tick_scene
+  // picks each frame the rung each one's distance from its scene's camera affords: the main view's,
+  // a scenes: entry's or a mount's viewport. One cache builds the ladders for all of them, so a
+  // mesh two scenes draw is built once. CVC_ARIGL_LOD=0 draws them whole.
+  void lod_options(RealizeOptions &o) {
+    if (const char *e = std::getenv("CVC_ARIGL_LOD"); e && std::string(e) == "0")
+      return;
+    if (!lod_cache_)
+      lod_cache_ = std::make_unique<LodPyramidCache>();
+    o.lod = lod_cache_.get();
+    o.lod_auto = false;
+    o.lod_select = true;
+#ifdef __EMSCRIPTEN__
+    o.lod_preset = cvc::lod::quality_preset::aggressive;
+#else
+    o.lod_preset = cvc::lod::quality_preset::balanced;
+#endif
+  }
+
   void realize(const ari::Scene &scene, const std::string &prefix,
                std::vector<std::string> *warns) override {
     stop_world_thread(); // the old world's worker goes before the world does
@@ -347,6 +400,7 @@ public:
     RealizeOptions options;
     options.assets = &assets_; // each asset read once, for this scene and the document's scenes:
     options.count = [this](const std::string &expr) { return count(expr); };
+    lod_options(options);
     realized_ = realize_scene(sg, scene, prefix, warns, options);
     haveScene_ = true;
     for (const ari::SceneLight &l : scene.lights)
@@ -397,6 +451,7 @@ public:
       options.assets = &assets_;
       options.count = [this](const std::string &expr) { return count(expr); };
       options.physics_key = "scenes." + scene.id + ".physics"; // beside its nodes' state
+      lod_options(options);
       s->realized = realize_scene(*s->sg, scene, prefix, warns, options);
       scenes_.push_back(std::move(s));
     }
@@ -571,8 +626,11 @@ public:
       return;
     local_user_tried_ = true;
     try {
+      const std::optional<cvc::physics::body_state> start = std::exchange(local_start_, {});
+      const bool at_spawn = std::exchange(local_respawn_, false);
       local_user_ =
-          std::make_unique<local_user>(*realized_.app, *view_, *cam_, *world_worker_, *rules);
+          std::make_unique<local_user>(*realized_.app, *view_, *cam_, *world_worker_, *rules, "you",
+                                       std::string(), start ? &*start : nullptr, at_spawn);
       local_user_->set_gamepad(pad_);
       realized_.app->log(1, "ari: you walk in the scene's world, a participant of its local "
                             "holon\n");
@@ -590,6 +648,9 @@ public:
     local_user_tried_ = false;
   }
   const local_user *local_walker() const { return local_user_.get(); }
+  std::optional<cvc::physics::body_state> local_start_; // set_local_walk_start's, once
+  // set_local_walk_respawn's, once.
+  bool local_respawn_ = false;
   void set_gamepad(SdlGamepad *pad) {
     pad_ = pad;
     if (local_user_)
@@ -786,6 +847,9 @@ private:
 
   SceneRenderer *view_;
   CameraController *cam_;
+  // The ladders of every scene's `lod: true` meshes (lod_options), declared before the scenes so
+  // it outlives their builds.
+  std::unique_ptr<LodPyramidCache> lod_cache_;
   RealizedScene
       realized_; // owns StageLighting rigs; outlives the render loop (adapter outlives use)
   bool haveScene_ = false;
@@ -831,6 +895,15 @@ AriRuntime::AriRuntime(SceneRenderer &view, CameraController &cam, ImGuiOverlay 
   // declared before app_rt_, so the Runtime it points at is destroyed first.
   app_rt_.set_backend(backend_);
   backend_.install(app_rt_.runtime(), *overlay_);
+#ifdef __EMSCRIPTEN__
+  // docs/roadmap/ARIADNE_THEMES.md 5.3: the page follows the look (its loading screen and error
+  // lines), and the page's prefers-color-scheme is the system's mode (frame()).
+  backend_.set_tells_system_mode(true);
+  backend_.set_ui_look_handler([](const ari::UiLook &look) {
+    const UiPageLook page = ui_page_look(look);
+    cvcgl_page_look(ui_page_vars_text(page).c_str(), page.color_scheme.c_str());
+  });
+#endif
   // The scene prefix is the document's (arigl), and the camera, touch, lighting, HUD and settings
   // subscribers under it run on this, the render thread: the document is never pumped on a worker
   // (STATE_EXEC_THREADED.md 4.8, S1-Q6). Before any load().
@@ -899,6 +972,7 @@ AriRuntime::AriRuntime(SceneRenderer &view, CameraController &cam, ImGuiOverlay 
       out.realized = adapter->realized();
       out.source = view_->viewportManager().primary().name();
       out.anchor = false;
+      out.extra = sceneExtras_.lock(); // the host's own nodes in it (set_scene_extras)
       return true;
     }
     const GlSceneAdapter::OtherScene *s = adapter->other_scene(id);
@@ -1124,6 +1198,7 @@ void AriRuntime::frame(double dt_seconds) {
   view_->processUIEvents(); // VTK interactor -> ImGui (widget input + camera nav)
   if (inputPump_)
     inputPump_(); // the host's own input, delivered this frame
+  pollSystemAppearance();
   cam_->update(moveDt);
   static_cast<GlSceneAdapter *>(scene_.get())->set_tick_dt(fixedClock_ ? dt_seconds : -1.0);
   if (fixedClock_) { // the UI's frame clock (a spinner) advances by dt too
@@ -1133,6 +1208,25 @@ void AriRuntime::frame(double dt_seconds) {
   app_rt_.drain(); // queued Ariadne actions + scheduler slice + (via the adapter) scene sync/tick
   adapter->step_local_user(moveDt); // the user in the world it stepped: their keys, the camera
   views_->update(moveDt); // what each viewport widget's view leaves out, and its camera
+}
+
+// docs/roadmap/ARIADNE_THEMES.md 5.2: the system's dark or light, for `mode: system`: the page's
+// prefers-color-scheme in a browser, SDL3's system theme once its video is up. Told only when
+// known, so a host that tells it some other way keeps its word; the runtime does nothing until it
+// changes.
+void AriRuntime::pollSystemAppearance() {
+  int sys = 0; // 1 dark, 2 light
+#if defined(__EMSCRIPTEN__)
+  sys = cvcgl_page_prefers_dark();
+#elif defined(CVC_ENABLE_SDL)
+  if (SDL_WasInit(SDL_INIT_VIDEO) != 0) {
+    backend_.set_tells_system_mode(true);
+    const SDL_SystemTheme t = SDL_GetSystemTheme();
+    sys = t == SDL_SYSTEM_THEME_DARK ? 1 : (t == SDL_SYSTEM_THEME_LIGHT ? 2 : 0);
+  }
+#endif
+  if (sys != 0)
+    app_rt_.set_system_appearance(sys == 1 ? "dark" : "light");
 }
 
 const ari::world_rules *AriRuntime::walk_rules() const {
@@ -1154,12 +1248,21 @@ void AriRuntime::set_local_walk(local_walk walk) {
   static_cast<GlSceneAdapter *>(scene_.get())->stop_local_user(); // made again at the next frame
 }
 
+void AriRuntime::set_local_walk_start(const cvc::physics::body_state &start) {
+  static_cast<GlSceneAdapter *>(scene_.get())->local_start_ = start;
+}
+
+void AriRuntime::set_local_walk_respawn() {
+  static_cast<GlSceneAdapter *>(scene_.get())->local_respawn_ = true;
+}
+
 const local_user *AriRuntime::local_walker() const {
   return static_cast<const GlSceneAdapter *>(scene_.get())->local_walker();
 }
 
 void AriRuntime::set_gamepad(SdlGamepad *pad) {
   static_cast<GlSceneAdapter *>(scene_.get())->set_gamepad(pad);
+  app_rt_.runtime().post_pad(0, pad ? pad->held() : std::map<std::string, double>());
 }
 
 void AriRuntime::render() {
@@ -1218,6 +1321,10 @@ void AriRuntime::set_world_thread(bool on) {
 ari::AppRuntime &AriRuntime::app_runtime() { return app_rt_; }
 cvc::gl::ImGuiBackend &AriRuntime::backend() { return backend_; }
 SceneViews &AriRuntime::views() { return *views_; }
+
+void AriRuntime::set_scene_extras(std::weak_ptr<const std::vector<SceneTaggedNode>> extras) {
+  sceneExtras_ = std::move(extras);
+}
 
 const RealizedScene *AriRuntime::realized() const {
   return static_cast<const GlSceneAdapter *>(scene_.get())->realized();

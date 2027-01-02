@@ -32,6 +32,7 @@
 #include <cvc/ariadne/world_rules.h>    // world_rules: the rules tests
 #include <cvc/ariadne/world_vehicles.h> // vehicle_desc_of: a boat's numbers
 #include <cvc/core/app.h>
+#include <cvc/geometry/geometry.h>     // a mesh wall
 #include <cvc/geometry/height_field.h> // a sloped terrain for the G1
 #include <cvc/physics/backend.h>
 #include <cvc/physics/body.h>
@@ -1644,12 +1645,16 @@ TEST(HolonPhysicsTest, PoseLessPeerHasNoBodyUntilFirstSample) {
 // ── energy: what an avatar's controller may spend (ARIADNE_CONFERENCE_ROADMAP.md §5k) ──
 
 namespace {
+// Every state's refill set to W (the one refill before ARIADNE_WORLDS.md section 18.13).
+void refill_all(cvc::ariadne::avatar_energy_policy &e, double w) {
+  e.refill_rest = e.refill_walk = e.refill_run = e.refill_exhausted = w;
+}
 holon_config energy_config(double reserve_max, double power_rest = 300.0,
                            cvc::ariadne::avatar_energy_policy::when_empty empty =
                                cvc::ariadne::avatar_energy_policy::when_empty::rest) {
   holon_config cfg = physics_config();
   cfg.rules.policy.energy.reserve_max = reserve_max;
-  cfg.rules.policy.energy.power_rest = power_rest;
+  refill_all(cfg.rules.policy.energy, power_rest);
   cfg.rules.policy.energy.empty = empty;
   return cfg;
 }
@@ -1690,8 +1695,8 @@ TEST(HolonEnergyTest, AHeavierAvatarAcceleratesMoreSlowly) {
   EXPECT_NEAR(b, 0.5 * a, 0.05) << "the push is the same; the mass is not";
 }
 
-// Walking fast costs more than resting power refills, so the reserve drains; standing refills it.
-TEST(HolonEnergyTest, WalkingFastSpendsTheReserveAndRestingRefillsIt) {
+// Running costs more than its refill, so the battery drains; standing refills it, faster.
+TEST(HolonEnergyTest, RunningSpendsTheReserveAndRestingRefillsIt) {
   holon server(holon_role::server, physics_config());
   if (!server.physics())
     GTEST_SKIP() << "no Jolt backend in this build";
@@ -1704,18 +1709,25 @@ TEST(HolonEnergyTest, WalkingFastSpendsTheReserveAndRestingRefillsIt) {
   run(server, 240); // 2 s
   cvc::ariadne::avatar_energy e;
   ASSERT_TRUE(server.energy("A", e));
-  // Carrying 70 kg at 4 m/s: 0.2 x 70 x 9.81 x 4 = 549 W, more than the 300 W that refills it.
-  EXPECT_NEAR(e.power, 549.4, 15.0);
+  // Carrying 70 kg at 4 m/s, its run_speed (twice its walk): running's price, 0.4 x 70 x 9.81 x 4
+  // = 1098 W, more than the 100 W that refills it running.
+  EXPECT_NEAR(e.power, 1098.3, 15.0);
+  EXPECT_EQ(e.state, cvc::ariadne::avatar_refill_state::run);
+  EXPECT_DOUBLE_EQ(e.refill, 100.0);
   const double walked = e.reserve;
   EXPECT_LT(walked, full - 300.0) << "the walk drains it";
   server.set_intent("A", avatar_intent{});
   run(server, 240);
   EXPECT_GT(reserve(server, "A"), walked + 400.0) << "standing refills it";
+  const double stood = reserve(server, "A");
+  run(server, 120);
+  EXPECT_NEAR(reserve(server, "A") - stood, 400.0, 1e-6) << "standing still, at 400 W";
   // The books: every joule in and out is a line, and they balance.
   ASSERT_TRUE(server.energy("A", e));
   const cvc::ariadne::avatar_ledger &b = e.ledger;
   EXPECT_DOUBLE_EQ(b.start, full);
-  EXPECT_NEAR(b.refilled, 300.0 * b.time, 1e-6) << "resting power over every drive";
+  EXPECT_GT(b.refilled, 100.0 * b.time) << "its refills, by state, over every drive";
+  EXPECT_LT(b.refilled, 400.0 * b.time);
   EXPECT_GT(b.work, 500.0) << "getting 70 kg up to 4 m/s: 560 J";
   EXPECT_GT(b.carried, 1000.0);
   EXPECT_GT(b.distance, 7.0);
@@ -1724,7 +1736,8 @@ TEST(HolonEnergyTest, WalkingFastSpendsTheReserveAndRestingRefillsIt) {
 }
 
 // An empty reserve under the `rest` policy leaves resting power: it slows to the speed that
-// carries the body for 300 W, 300 / (0.2 x 70 x 9.81) = 2.18 m/s, and keeps walking at that.
+// carries the body for 300 W and keeps going at that. Past its 2 m/s walk, carrying costs more
+// (rising to running's price at 4), so that is 2.09 m/s, not walking's 300 / (0.2 m g), 2.18.
 TEST(HolonEnergyTest, AnEmptyReserveSlowsToWhatRestingPowerSustains) {
   holon server(holon_role::server, energy_config(/*reserve_max=*/2000.0));
   if (!server.physics())
@@ -1733,12 +1746,17 @@ TEST(HolonEnergyTest, AnEmptyReserveSlowsToWhatRestingPowerSustains) {
   server.add_participant("A", false, at(-9.0, 5.0));
   run(server, 12);
   server.set_intent("A", avatar_intent{vec3{4.0, 0.0, 0.0}});
-  // Up to 4 m/s in about a second: the push gives 12 m/s^2 until 1.2 kW caps it, near 1.2 m/s.
+  // Up to 4 m/s in a second and a half: the push gives 12 m/s^2 until 1.2 kW caps it, near
+  // 1.2 m/s, and carrying it costs more the faster it goes.
   run(server, 180);
-  EXPECT_GT(speed(server, "A"), 3.9) << "the reserve pays for the walk while it lasts";
-  run(server, 960); // 8 s: the ~1.3 kJ left at 249 W net runs out in about 5
+  EXPECT_GT(speed(server, "A"), 3.9) << "the reserve pays for the run while it lasts";
+  run(server, 960); // 8 s: the ~0.8 kJ left at 800 W net runs out in about 1
   EXPECT_LT(reserve(server, "A"), 1.0);
-  EXPECT_NEAR(speed(server, "A"), 300.0 / (0.2 * 70.0 * 9.81), 0.05);
+  const double mg = 70.0 * -server.rules().physics.gravity.z;
+  const double sustained =
+      cvc::ariadne::avatar_foot_price(server.energy_policy(), 2.0, 4.0).speed_for(300.0 / mg);
+  EXPECT_NEAR(sustained, 2.09, 0.005);
+  EXPECT_NEAR(speed(server, "A"), sustained, 0.05);
 }
 
 // Under `stop` an empty avatar speeds up no more -- it comes to a halt -- until a quarter of the
@@ -1754,7 +1772,7 @@ TEST(HolonEnergyTest, AStopPolicyHoldsAnEmptyAvatarUntilAQuarterRefills) {
   server.add_participant("A", false, at(-9.0, 5.0));
   run(server, 12);
   server.set_intent("A", avatar_intent{vec3{4.0, 0.0, 0.0}});
-  run(server, 300); // 1000 J at 499 W net is gone in about 2 s
+  run(server, 300); // 1000 J at some 800 W net is gone in about 1.3 s
   cvc::ariadne::avatar_energy e;
   ASSERT_TRUE(server.energy("A", e));
   EXPECT_TRUE(e.exhausted);
@@ -1789,6 +1807,80 @@ TEST(HolonEnergyTest, WithoutABudgetOnlyThePushIsLimited) {
   EXPECT_DOUBLE_EQ(reserve(server, "A"), 100.0);
 }
 
+// The run key asks walker@2 for its run_speed (4 m/s) in place of its walk_speed (2). Above a walk,
+// carrying the body costs more, rising to run_cost (0.4: a running human's 1 kcal/kg/km) at
+// 4 m/s, twice walking's per metre, and what it pays running is a line of its own. The default
+// policy pays for the run from its reserve: 1.1 kW against 300 W of resting power runs a full
+// 30 kJ out in some 37 s (about 150 m), and then it slows to what resting power carries.
+TEST(HolonEnergyTest, RunningCostsTwiceWalkingPerMetreOnALineOfItsOwn) {
+  holon server(holon_role::server, physics_config());
+  if (!server.physics())
+    GTEST_SKIP() << "no Jolt backend in this build";
+  using cvc::ariadne::avatar_energy;
+  server.set_statics(open_floor(), 1);
+  server.add_participant("A", false, at(-190.0, 5.0));
+  run(server, 12);
+  const cvc::ariadne::avatar_controller &ctl = server.controller_of("A");
+  const double walk_v = cvc::ariadne::controller_walk_speed(ctl);
+  const double run_v = cvc::ariadne::controller_run_speed(ctl);
+  EXPECT_DOUBLE_EQ(walk_v, 2.0);
+  EXPECT_DOUBLE_EQ(run_v, 4.0) << "walker@2's default: twice its walk";
+  const double mg = 70.0 * -server.rules().physics.gravity.z;
+  const auto paid = [](const avatar_energy &x) { return x.ledger.work + x.ledger.carried; };
+  struct pace {
+    double watts, per_metre, metres;
+  };
+  // At SPEED: 2 s to settle into it, then 5 s measured (A0 and A1 the books either side).
+  const auto measure = [&](double v, avatar_energy &a0, avatar_energy &a1) {
+    server.set_intent("A", avatar_intent{vec3{v, 0.0, 0.0}});
+    run(server, 240);
+    EXPECT_TRUE(server.energy("A", a0));
+    run(server, 600);
+    EXPECT_TRUE(server.energy("A", a1));
+    const double j = paid(a1) - paid(a0), d = a1.ledger.distance - a0.ledger.distance;
+    return pace{j / (a1.ledger.time - a0.ledger.time), d > 0.0 ? j / d : 0.0, d};
+  };
+  avatar_energy w0, w1, r0, r1;
+  const pace walking = measure(walk_v, w0, w1);
+  EXPECT_NEAR(walking.per_metre, 0.2 * mg, 0.5) << "walking's price, 137 J a metre";
+  EXPECT_NEAR(walking.watts, 0.2 * mg * walk_v, 1.0);
+  EXPECT_EQ(w1.ledger.ran, 0.0) << "a walk is not a run";
+  EXPECT_EQ(w1.ledger.ran_distance, 0.0);
+  const double ran_from = paid(w1), ran_at = w1.ledger.distance;
+  const pace running = measure(run_v, r0, r1);
+  EXPECT_NEAR(running.per_metre, 0.4 * mg, 1.0) << "running's, 275 J a metre";
+  EXPECT_NEAR(running.watts, 0.4 * mg * run_v, 15.0);
+  EXPECT_NEAR(running.per_metre / walking.per_metre, 2.0, 0.01);
+  EXPECT_NEAR(running.metres, 5.0 * run_v, 0.05);
+  // The run line: every joule it paid and every metre it went since it asked to run.
+  EXPECT_NEAR(r1.ledger.ran, paid(r1) - ran_from, 1e-6);
+  EXPECT_NEAR(r1.ledger.ran_distance, r1.ledger.distance - ran_at, 1e-9);
+  EXPECT_NEAR(r1.ledger.residual(r1.reserve), 0.0, 1e-6) << "a share of the lines, not one more";
+
+  // On until the reserve is gone, then 5 s more: it slows to what 300 W carries.
+  const double run_start = w1.ledger.time;
+  avatar_energy e = r1;
+  while (e.reserve > 0.0 && e.ledger.time - run_start < 60.0) {
+    run(server, 12);
+    ASSERT_TRUE(server.energy("A", e));
+  }
+  ASSERT_LE(e.reserve, 0.0) << "1.1 kW against running's 100 W refill runs it out";
+  const double lasted = e.ledger.time - run_start, covered = e.ledger.distance - ran_at;
+  EXPECT_NEAR(lasted, 30.0, 1.0) << "30 kJ at about 1 kW net";
+  EXPECT_NEAR(covered, 119.0, 5.0);
+  run(server, 600);
+  ASSERT_TRUE(server.energy("A", e));
+  const double sustained = cvc::ariadne::avatar_foot_price(server.energy_policy(), walk_v, run_v)
+                               .speed_for(server.energy_policy().refill_exhausted / mg);
+  EXPECT_NEAR(speed(server, "A"), sustained, 0.02) << "what the exhausted refill carries, 2.09 m/s";
+  EXPECT_NEAR(e.ledger.ran, paid(e) - ran_from, 1e-6);
+  EXPECT_NEAR(e.ledger.residual(e.reserve), 0.0, 1e-6);
+  std::printf("person (70 kg): walking %.1f m/s %.1f W, %.1f J/m; running %.1f m/s %.1f W, %.1f "
+              "J/m; a full reserve runs %.1f s (%.0f m), then %.2f m/s on its exhausted refill\n",
+              walk_v, walking.watts, walking.per_metre, run_v, running.watts, running.per_metre,
+              lasted, covered, sustained);
+}
+
 // The client predicts its avatar's spending as the server does, and a server reserve corrects the
 // prediction by how far it was off at that tick (once: the same tick again is a no-op).
 TEST(HolonEnergyTest, ThePredictionSpendsLikeTheServerAndTakesItsCorrection) {
@@ -1821,6 +1913,210 @@ TEST(HolonEnergyTest, ThePredictionSpendsLikeTheServerAndTakesItsCorrection) {
   EXPECT_NEAR(ce.ledger.residual(ce.reserve), 0.0, 1e-6) << "and the books still balance";
   server.apply_authoritative_reserve("A", t, 0.0);
   EXPECT_GT(reserve(server, "A"), 20000.0) << "the server takes no correction";
+}
+
+// ── the refill by state and the room's shared reserve (ARIADNE_WORLDS.md section 18.13) ──
+
+namespace {
+using cvc::ariadne::avatar_refill_state;
+using cvc::ariadne::avatar_shared_policy;
+using cvc::ariadne::avatar_world;
+// One tick of a bare world: the refills, each avatar's drive, the step.
+void tick(avatar_world &w, const std::vector<std::pair<std::string, avatar_intent>> &in) {
+  w.refill();
+  for (const auto &[pid, intent] : in)
+    w.drive(pid, intent);
+  w.step();
+}
+avatar_intent toward_x(double v) { return avatar_intent{vec3{v, 0.0, 0.0}}; }
+bool jolt_runs() {
+  holon probe(holon_role::server, physics_config());
+  return probe.physics();
+}
+} // namespace
+
+// Each battery asks for its state's refill: resting 400 W, walking 300, running 100, exhausted
+// 300 (the defaults), the state read from how fast the avatar moves before its drive.
+TEST(AvatarWorldSharedReserve, TheRefillFollowsWhatTheAvatarIsDoing) {
+  if (!jolt_runs())
+    GTEST_SKIP() << "no Jolt backend in this build";
+  avatar_world w(1.0 / 120.0, cvc::ariadne::avatar_body{});
+  w.set_statics(open_floor());
+  w.set_shared_policy(avatar_shared_policy{});
+  w.add_avatar("A", at(0.0, 0.0), true);
+  for (int i = 0; i < 12; ++i)
+    tick(w, {{"A", avatar_intent{}}});
+  w.set_reserve("A", 10000.0);
+  const double before = w.energy("A").reserve;
+  tick(w, {{"A", avatar_intent{}}});
+  cvc::ariadne::avatar_energy e = w.energy("A");
+  EXPECT_EQ(e.state, avatar_refill_state::rest);
+  EXPECT_DOUBLE_EQ(e.refill, 400.0);
+  EXPECT_NEAR(e.reserve - before, 400.0 / 120.0, 1e-9) << "standing still: its refill, all of it";
+  for (int i = 0; i < 120; ++i)
+    tick(w, {{"A", toward_x(2.0)}});
+  e = w.energy("A");
+  EXPECT_EQ(e.state, avatar_refill_state::walk) << "at its 2 m/s walk";
+  EXPECT_DOUBLE_EQ(e.refill, 300.0);
+  for (int i = 0; i < 120; ++i)
+    tick(w, {{"A", toward_x(4.0)}});
+  e = w.energy("A");
+  EXPECT_EQ(e.state, avatar_refill_state::run) << "past 1.05 times its walk";
+  EXPECT_DOUBLE_EQ(e.refill, 100.0);
+  w.set_reserve("A", 0.0);
+  tick(w, {{"A", toward_x(4.0)}}); // it spends its refill and is out
+  ASSERT_TRUE(w.energy("A").exhausted);
+  tick(w, {{"A", toward_x(4.0)}});
+  e = w.energy("A");
+  EXPECT_EQ(e.state, avatar_refill_state::exhausted) << "however fast it still goes";
+  EXPECT_DOUBLE_EQ(e.refill, 300.0);
+  EXPECT_NEAR(e.ledger.residual(e.reserve), 0.0, 1e-6);
+  EXPECT_NEAR(w.shared_reserve().residual(), 0.0, 1e-6);
+  EXPECT_STREQ(cvc::ariadne::avatar_refill_state_name(e.state), "exhausted");
+}
+
+// A full battery takes nothing: what it is granted goes straight back, so a room standing about
+// draws nothing from its shared reserve. A full shared reserve spills what it regains.
+TEST(AvatarWorldSharedReserve, AFullBatteryGivesItsGrantBack) {
+  if (!jolt_runs())
+    GTEST_SKIP() << "no Jolt backend in this build";
+  avatar_world w(1.0 / 120.0, cvc::ariadne::avatar_body{});
+  w.set_statics(open_floor());
+  avatar_shared_policy p;
+  p.capacity = p.start = 1000.0;
+  p.regen = 60.0;
+  w.set_shared_policy(p);
+  w.add_avatar("A", at(0.0, 0.0), true);
+  w.add_avatar("B", at(3.0, 0.0), true);
+  for (int i = 0; i < 240; ++i)
+    tick(w, {{"A", avatar_intent{}}, {"B", avatar_intent{}}});
+  const cvc::ariadne::avatar_shared_reserve &sr = w.shared_reserve();
+  EXPECT_NEAR(sr.level, 1000.0, 1e-9);
+  EXPECT_NEAR(sr.ledger.given, 0.0, 1e-9);
+  EXPECT_NEAR(sr.ledger.spilled, 120.0, 1e-9) << "2 s of 60 W it could not hold";
+  EXPECT_NEAR(sr.asked, 800.0, 1e-9) << "each still asks its 400 W";
+  EXPECT_EQ(sr.share, 1.0);
+  EXPECT_NEAR(sr.residual(), 0.0, 1e-9);
+  EXPECT_EQ(w.energy("A").reserve, w.energy_policy().reserve_max);
+}
+
+// When the shared reserve holds less than the batteries ask, each gets the same share of what it
+// asked: what it regains, split by their asks.
+TEST(AvatarWorldSharedReserve, AShortReserveIsSharedEvenly) {
+  if (!jolt_runs())
+    GTEST_SKIP() << "no Jolt backend in this build";
+  avatar_world w(1.0 / 120.0, cvc::ariadne::avatar_body{});
+  w.set_statics(open_floor());
+  avatar_shared_policy p;
+  p.capacity = 100000.0;
+  p.start = 0.0;
+  p.regen = 300.0;
+  w.set_shared_policy(p);
+  w.add_avatar("A", at(0.0, 0.0), true);
+  w.add_avatar("B", at(0.0, 5.0), true);
+  w.set_reserve("A", 5000.0);
+  w.set_reserve("B", 5000.0);
+  tick(w, {{"A", avatar_intent{}}, {"B", avatar_intent{}}});
+  EXPECT_NEAR(w.shared_reserve().share, 300.0 / 800.0, 1e-12) << "300 W for two 400 W asks";
+  EXPECT_NEAR(w.energy("A").refill, 150.0, 1e-9);
+  EXPECT_NEAR(w.energy("B").refill, 150.0, 1e-9);
+  EXPECT_NEAR(w.shared_reserve().level, 0.0, 1e-12) << "it gives all it holds";
+  // A walks (asking 300 W), B stands (400 W): 300 W split 3:4.
+  for (int i = 0; i < 120; ++i)
+    tick(w, {{"A", toward_x(2.0)}, {"B", avatar_intent{}}});
+  EXPECT_NEAR(w.shared_reserve().share, 300.0 / 700.0, 1e-12);
+  EXPECT_NEAR(w.energy("A").refill, 300.0 * 300.0 / 700.0, 1e-9);
+  EXPECT_NEAR(w.energy("B").refill, 400.0 * 300.0 / 700.0, 1e-9);
+  EXPECT_NEAR(w.shared_reserve().residual(), 0.0, 1e-6);
+}
+
+// The books balance to the joule, the shared reserve's and each battery's, through refills that
+// overflow, a short reserve, an avatar removed holding a grant, and a policy changed.
+TEST(AvatarWorldSharedReserve, TheBooksBalanceToTheJoule) {
+  if (!jolt_runs())
+    GTEST_SKIP() << "no Jolt backend in this build";
+  avatar_world w(1.0 / 120.0, cvc::ariadne::avatar_body{});
+  w.set_statics(open_floor());
+  avatar_shared_policy p;
+  p.capacity = 20000.0;
+  p.start = 4000.0;
+  p.regen = 500.0;
+  w.set_shared_policy(p);
+  w.add_avatar("A", at(0.0, 0.0), true);
+  w.add_avatar("B", at(0.0, 5.0), true);
+  w.add_avatar("C", at(0.0, -5.0), true);
+  const auto kept = [&w](const char *pid) {
+    const cvc::ariadne::avatar_ledger &b = w.energy(pid).ledger;
+    return b.refilled - b.overflow;
+  };
+  for (int i = 0; i < 1200; ++i) // 10 s: A runs, B walks then stops, C stands
+    tick(w, {{"A", toward_x(4.0)}, {"B", toward_x(i < 600 ? 2.0 : 0.0)}, {"C", avatar_intent{}}});
+  const double c_kept = kept("C");
+  w.refill();
+  w.remove_avatar("C"); // holding its grant for this tick
+  w.drive("A", toward_x(4.0));
+  w.drive("B", avatar_intent{});
+  w.step();
+  p.capacity = 300.0; // cut below its level, and regaining less than the two ask
+  p.regen = 100.0;
+  w.set_shared_policy(p);
+  for (int i = 0; i < 600; ++i)
+    tick(w, {{"A", avatar_intent{}}, {"B", toward_x(4.0)}});
+  const cvc::ariadne::avatar_shared_reserve &sr = w.shared_reserve();
+  EXPECT_NEAR(sr.residual(), 0.0, 1e-6);
+  EXPECT_NEAR(sr.lent, 0.0, 1e-9) << "every grant taken or given back";
+  EXPECT_NEAR(sr.ledger.given, kept("A") + kept("B") + c_kept, 1e-6)
+      << "what it gave is what the batteries kept";
+  EXPECT_LT(sr.share, 1.0) << "it runs short";
+  for (const char *pid : {"A", "B"})
+    EXPECT_NEAR(w.energy(pid).ledger.residual(w.energy(pid).reserve), 0.0, 1e-6) << pid;
+}
+
+// A client predicting its own avatar refills as the relay's shared reserve does: with the relay's
+// share each tick, its battery stays with the relay's to the micro-joule; one never told the
+// share refills faster than the relay lets it.
+TEST(HolonEnergyTest, TheClientRefillsAsTheRelaysSharedReserveDoes) {
+  holon_config cfg = physics_config();
+  cfg.rules.shared_reserve.capacity = 2000.0;
+  cfg.rules.shared_reserve.start = 0.0;
+  cfg.rules.shared_reserve.regen = 150.0; // less than one battery asks standing or walking
+  holon server(holon_role::server, cfg), client(holon_role::client, cfg),
+      untold(holon_role::client, cfg);
+  if (!server.physics())
+    GTEST_SKIP() << "no Jolt backend in this build";
+  for (holon *h : {&server, &client, &untold}) {
+    h->set_statics(open_floor(), 1);
+    h->add_participant("A", h != &server, at(-8.0, 5.0));
+  }
+  const double dt = server.clock().fixed_dt();
+  const auto frame = [&](const avatar_intent &in) {
+    for (holon *h : {&server, &client, &untold})
+      h->set_intent("A", in);
+    server.advance(dt);
+    cvc::ariadne::avatar_shared_reserve sr;
+    ASSERT_TRUE(server.shared_reserve(sr));
+    client.apply_shared_reserve(server.tick(), sr.level, sr.share);
+    client.advance(dt);
+    untold.advance(dt);
+  };
+  for (int i = 0; i < 240; ++i) // 2 s running, then 2 s standing
+    frame(avatar_intent{vec3{4.0, 0.0, 0.0}});
+  for (int i = 0; i < 240; ++i)
+    frame(avatar_intent{});
+  cvc::ariadne::avatar_shared_reserve sr;
+  ASSERT_TRUE(server.shared_reserve(sr));
+  EXPECT_LT(sr.share, 1.0) << "the relay's reserve ran short";
+  EXPECT_NEAR(reserve(client, "A"), reserve(server, "A"), 1e-6) << "the relay's share, its refill";
+  EXPECT_GT(reserve(untold, "A"), reserve(server, "A") + 100.0) << "all it asked, unshared";
+  cvc::ariadne::avatar_energy ce;
+  ASSERT_TRUE(client.energy("A", ce));
+  EXPECT_NEAR(ce.refill, 400.0 * sr.share, 1e-9);
+  cvc::ariadne::avatar_shared_reserve csr;
+  ASSERT_TRUE(client.shared_reserve(csr));
+  EXPECT_NEAR(csr.level, sr.level, 1e-9) << "the relay's level, for its window";
+  server.apply_shared_reserve(server.tick() + 5, 0.0, 0.0);
+  ASSERT_TRUE(server.shared_reserve(csr));
+  EXPECT_NEAR(csr.share, sr.share, 1e-12) << "a server takes none";
 }
 
 // ── authority: the server's veto and overrides (§5h propose -> veto -> override) ──
@@ -2945,6 +3241,28 @@ TEST(HolonHumanoidTest, TheRulesTakeHumanoid1WithinThePolicysRange) {
   cfg.rules.controllers.back().params["max_vx"] = 0.8;
   cfg.rules.controllers.back().params["k_yaw"] = 0.0;
   EXPECT_NE(cvc::ariadne::check_world_rules(cfg.rules).find("k_yaw"), std::string::npos);
+  // walk_policy: 0, unitree_rl_gym's network (the default), or 1, the rough-ground one.
+  cfg.rules.controllers.back().params["k_yaw"] = 2.0;
+  EXPECT_EQ(cvc::ariadne::avatar_humanoid_of(cfg.rules.controllers.back().params).walk_policy, 0);
+  cfg.rules.controllers.back().params["walk_policy"] = 1.0;
+  EXPECT_EQ(cvc::ariadne::check_world_rules(cfg.rules), "");
+  EXPECT_EQ(cvc::ariadne::avatar_humanoid_of(cfg.rules.controllers.back().params).walk_policy, 1);
+  cfg.rules.controllers.back().params["walk_policy"] = 2.0;
+  EXPECT_EQ(cvc::ariadne::check_world_rules(cfg.rules), "");
+  EXPECT_EQ(cvc::ariadne::avatar_humanoid_of(cfg.rules.controllers.back().params).walk_policy, 2);
+  for (const double bad : {3.0, 0.5, -1.0}) {
+    cfg.rules.controllers.back().params["walk_policy"] = bad;
+    EXPECT_NE(cvc::ariadne::check_world_rules(cfg.rules).find("walk_policy"), std::string::npos)
+        << bad;
+  }
+  // get_up: the seconds a fallen robot tries to get up, 0 to 600.
+  cfg.rules.controllers.back().params["walk_policy"] = 0.0;
+  EXPECT_EQ(cvc::ariadne::avatar_humanoid_of(cfg.rules.controllers.back().params).get_up, 0.0);
+  cfg.rules.controllers.back().params["get_up"] = 20.0;
+  EXPECT_EQ(cvc::ariadne::check_world_rules(cfg.rules), "");
+  EXPECT_EQ(cvc::ariadne::avatar_humanoid_of(cfg.rules.controllers.back().params).get_up, 20.0);
+  cfg.rules.controllers.back().params["get_up"] = -1.0;
+  EXPECT_NE(cvc::ariadne::check_world_rules(cfg.rules).find("get_up"), std::string::npos);
 }
 
 // mjchar's from_intent: the world's move turned into the robot's heading frame and cut to its
@@ -3059,6 +3377,190 @@ TEST(HolonHumanoidTest, TwoServersWalkTheSameG1ToTheBit) {
   EXPECT_EQ(a.walker("A")->digest(), b.walker("A")->digest());
   const body_state sa = a.state("A"), sb = b.state("A");
   EXPECT_EQ(std::memcmp(&sa.position, &sb.position, sizeof sa.position), 0);
+}
+
+// What a G1's motors draw is its avatar's energy (docs/MUJOCO.md "Energy"): its own ledger lines,
+// its power that draw and its distance the pelvis's. Its battery pays the draw, refilled from the
+// room's shared reserve at its state's rate (standing, 400 W: more than it draws, so a full
+// battery stays full; walking, 300 W: less, so it runs down), and the books balance; with the
+// controller's `charge: 0` it is only shown. A robot whose battery runs out stands. A client whose
+// box stands in for the robot books nothing.
+TEST(HolonHumanoidTest, AG1sMotorsDrawIntoItsLedger) {
+  if (!humanoid_runs())
+    GTEST_SKIP() << "built without MuJoCo (CVC_WITH_MUJOCO)";
+  using cvc::ariadne::avatar_energy;
+  const auto drawn = [](const avatar_energy &e) {
+    return e.ledger.robot_motors + e.ledger.robot_copper + e.ledger.robot_idle;
+  };
+  holon server(holon_role::server, humanoid_config());
+  if (!server.physics())
+    GTEST_SKIP() << "no Jolt backend in this build";
+  server.set_statics(room_statics(), 1);
+  server.add_participant("A", false, at(4.0, 0.0));
+  avatar_energy e0, e1, e2;
+  ASSERT_TRUE(server.energy("A", e0));
+  run(server, 240); // 2 s standing
+  ASSERT_TRUE(server.energy("A", e1));
+  EXPECT_NEAR(e1.ledger.time, 2.0, 1e-9);
+  EXPECT_NEAR(drawn(e1) / e1.ledger.time, 135.0, 5.0) << "a G1 standing";
+  EXPECT_NEAR(e1.power, 135.0, 5.0);
+  EXPECT_NEAR(e1.robot_mass, server.walker("A")->robot().mass(), 1e-12);
+  EXPECT_EQ(e1.reserve, e0.reserve) << "standing, its 400 W refill covers its 135 W draw";
+  EXPECT_NEAR(e1.ledger.robot_charged, drawn(e1), 1e-9) << "its battery pays the draw";
+  EXPECT_EQ(e1.state, cvc::ariadne::avatar_refill_state::rest);
+  EXPECT_NEAR(e1.ledger.residual(e1.reserve), 0.0, 1e-6);
+  avatar_intent walk;
+  walk.move = vec3{0.8, 0.0, 0.0};
+  walk.yaw = 0.0;
+  server.set_intent("A", walk);
+  run(server, 600); // 5 s at 0.8 m/s
+  ASSERT_TRUE(server.energy("A", e2));
+  const double t = e2.ledger.time - e1.ledger.time, d = e2.ledger.distance - e1.ledger.distance;
+  const double w = (drawn(e2) - drawn(e1)) / t;
+  std::printf("humanoid: standing %.1f W; walking 0.8 m/s %.1f W (motors %.1f, copper %.1f, idle "
+              "%.1f), %.2f m in 5 s, peak %.0f W, cost of transport %.2f (%.1f kg)\n",
+              drawn(e1) / e1.ledger.time, w, (e2.ledger.robot_motors - e1.ledger.robot_motors) / t,
+              (e2.ledger.robot_copper - e1.ledger.robot_copper) / t,
+              (e2.ledger.robot_idle - e1.ledger.robot_idle) / t, d, e2.ledger.peak_power,
+              (drawn(e2) - drawn(e1)) / (e2.robot_mass * 9.80665 * d), e2.robot_mass);
+  EXPECT_GT(w, 250.0);
+  EXPECT_GT(d, 3.0);
+  EXPECT_GE(e2.ledger.peak_power, w);
+  EXPECT_EQ(e2.state, cvc::ariadne::avatar_refill_state::walk);
+  EXPECT_LT(e2.reserve, e0.reserve) << "walking, it draws more than its 300 W refill";
+  EXPECT_NEAR(e2.ledger.residual(e2.reserve), 0.0, 1e-6);
+  cvc::ariadne::avatar_shared_reserve room;
+  ASSERT_TRUE(server.shared_reserve(room));
+  EXPECT_GT(room.ledger.given, 0.0) << "its battery drew on the room's shared reserve";
+  EXPECT_NEAR(room.residual(), 0.0, 1e-6);
+  // Its state is what it is told: its pelvis surges past 1.05 x its 0.8 m/s within each stride,
+  // but it walks on every tick; told 1.0 m/s, it runs.
+  for (int i = 0; i < 60; ++i) {
+    run(server, 1);
+    ASSERT_TRUE(server.energy("A", e2));
+    ASSERT_EQ(e2.state, cvc::ariadne::avatar_refill_state::walk) << "tick " << i;
+  }
+  avatar_intent fast = walk;
+  fast.move = vec3{1.0, 0.0, 0.0};
+  server.set_intent("A", fast);
+  run(server, 2);
+  ASSERT_TRUE(server.energy("A", e2));
+  EXPECT_EQ(e2.state, cvc::ariadne::avatar_refill_state::run);
+
+  // charge: 0 only shows the draw: the battery is not spent.
+  holon_config shown = humanoid_config();
+  shown.rules.controllers.back().params["charge"] = 0.0;
+  holon free_(holon_role::server, shown);
+  free_.set_statics(room_statics(), 1);
+  free_.add_participant("A", false, at(4.0, 0.0));
+  free_.set_intent("A", walk);
+  run(free_, 240);
+  avatar_energy f;
+  ASSERT_TRUE(free_.energy("A", f));
+  EXPECT_EQ(f.reserve, e0.reserve) << "shown, not charged";
+  EXPECT_EQ(f.ledger.robot_charged, 0.0);
+  EXPECT_GT(drawn(f), 0.0);
+  EXPECT_NEAR(f.ledger.residual(f.reserve), 0.0, 1e-6);
+
+  // Charged: the reserve pays the draw, and resting power refills it.
+  holon_config cfg = humanoid_config();
+  cfg.rules.controllers.back().params["charge"] = 1.0;
+  cfg.rules.policy.energy.reserve_max = 1000.0;
+  refill_all(cfg.rules.policy.energy, 50.0); // less than it draws standing: it runs down
+  holon paid(holon_role::server, cfg);
+  paid.set_statics(room_statics(), 1);
+  paid.add_participant("A", false, at(4.0, 0.0));
+  paid.set_intent("A", walk);
+  run(paid, 120);
+  avatar_energy c;
+  ASSERT_TRUE(paid.energy("A", c));
+  EXPECT_NEAR(c.ledger.robot_charged, drawn(c), 1e-9);
+  EXPECT_NEAR(c.reserve, 1000.0 + c.ledger.refilled - drawn(c), 1e-6);
+  EXPECT_NEAR(c.ledger.residual(c.reserve), 0.0, 1e-6);
+  EXPECT_FALSE(paid.walker("A")->standing()) << "walking on its reserve";
+  // Its reserve runs out about 3 s on (1000 J at some 270 W net), and a stop finds a calm moment
+  // to stand within 5 s: 10 s on it stands, and stays standing (it draws more than the refill).
+  run(paid, 1200);
+  ASSERT_TRUE(paid.energy("A", c));
+  EXPECT_TRUE(c.exhausted);
+  EXPECT_EQ(c.reserve, 0.0);
+  EXPECT_GT(c.ledger.unpaid, 0.0);
+  EXPECT_NEAR(c.ledger.residual(c.reserve), 0.0, 1e-6);
+  EXPECT_TRUE(paid.walker("A")->standing()) << "out of reserve, a robot stands";
+  EXPECT_FALSE(paid.walker("A")->fallen());
+
+  // A client whose box stands in for the robot: no draw, no spending, the reserve as it was.
+  holon client(holon_role::client, humanoid_config());
+  client.set_statics(room_statics(), 1);
+  client.add_participant("A", true, at(4.0, 0.0));
+  ASSERT_EQ(client.walker("A"), nullptr);
+  avatar_energy b0, b1;
+  ASSERT_TRUE(client.energy("A", b0));
+  client.set_intent("A", walk);
+  run(client, 360);
+  ASSERT_TRUE(client.energy("A", b1));
+  EXPECT_EQ(b1.reserve, b0.reserve);
+  EXPECT_EQ(b1.power, 0.0);
+  EXPECT_EQ(b1.robot_mass, 0.0);
+  EXPECT_EQ(b1.ledger.work + b1.ledger.carried, 0.0);
+  EXPECT_GT(b1.ledger.distance, 1.0) << "the box still walks";
+}
+
+// The run key asks humanoid@1 for its max_vx (1 m/s) in place of its walk_speed (0.8): the G1's
+// policy was trained to walk (vx up to 1), so its run is its fastest walk, not a run. What its
+// motors draw while it is asked to is its run line, with the metres it went.
+TEST(HolonHumanoidTest, AG1sRunIsItsFastestWalkOnTheRunLine) {
+  if (!humanoid_runs())
+    GTEST_SKIP() << "built without MuJoCo (CVC_WITH_MUJOCO)";
+  using cvc::ariadne::avatar_energy;
+  const auto drawn = [](const avatar_energy &e) {
+    return e.ledger.robot_motors + e.ledger.robot_copper + e.ledger.robot_idle;
+  };
+  const holon_config cfg = humanoid_config();
+  const cvc::ariadne::avatar_controller &ctl = cfg.rules.controllers.back();
+  const double walk_v = cvc::ariadne::controller_walk_speed(ctl);
+  const double run_v = cvc::ariadne::controller_run_speed(ctl);
+  EXPECT_DOUBLE_EQ(walk_v, 0.8);
+  EXPECT_DOUBLE_EQ(run_v, 1.0) << "its max_vx";
+  holon server(holon_role::server, cfg);
+  if (!server.physics())
+    GTEST_SKIP() << "no Jolt backend in this build";
+  server.set_statics(open_floor(), 1);
+  server.add_participant("A", false, at(-10.0, 0.0));
+  run(server, 120);
+  struct pace {
+    double watts, per_metre, metres;
+  };
+  // At V: 2 s to settle into it, then 5 s measured (A0 and A1 the books either side).
+  const auto measure = [&](double v, avatar_energy &a0, avatar_energy &a1) {
+    avatar_intent in;
+    in.move = vec3{v, 0.0, 0.0};
+    in.yaw = 0.0;
+    server.set_intent("A", in);
+    run(server, 240);
+    EXPECT_TRUE(server.energy("A", a0));
+    run(server, 600);
+    EXPECT_TRUE(server.energy("A", a1));
+    const double j = drawn(a1) - drawn(a0), d = a1.ledger.distance - a0.ledger.distance;
+    return pace{j / (a1.ledger.time - a0.ledger.time), d > 0.0 ? j / d : 0.0, d};
+  };
+  avatar_energy w0, w1, r0, r1;
+  const pace walking = measure(walk_v, w0, w1);
+  EXPECT_EQ(w1.ledger.ran, 0.0) << "a walk is not a run";
+  EXPECT_EQ(w1.ledger.ran_distance, 0.0);
+  const double ran_from = drawn(w1), ran_at = w1.ledger.distance;
+  const pace running = measure(run_v, r0, r1);
+  EXPECT_NEAR(r1.ledger.ran, drawn(r1) - ran_from, 1e-6) << "all it drew since it was asked to run";
+  EXPECT_NEAR(r1.ledger.ran_distance, r1.ledger.distance - ran_at, 1e-9);
+  EXPECT_EQ(r1.ledger.work + r1.ledger.carried, 0.0) << "a robot's run is its motors' draw";
+  EXPECT_NEAR(r1.ledger.residual(r1.reserve), 0.0, 1e-6);
+  EXPECT_FALSE(server.walker("A")->fallen());
+  EXPECT_GT(running.metres, walking.metres + 0.5) << "faster";
+  EXPECT_GT(running.watts, walking.watts) << "and it draws more";
+  std::printf("humanoid (%.1f kg): walking %.1f m/s %.1f W, %.0f J/m (%.2f m in 5 s); its run, "
+              "%.1f m/s %.1f W, %.0f J/m (%.2f m in 5 s)\n",
+              r1.robot_mass, walk_v, walking.watts, walking.per_metre, walking.metres, run_v,
+              running.watts, running.per_metre, running.metres);
 }
 
 // A client predicts its humanoid with the walker's box unless it asks for the full model.
@@ -3250,8 +3752,9 @@ TEST(HolonHumanoidTest, AG1WalksOnTheRoomsTerrain) {
   EXPECT_GT(s.position.z, 0.08);
 }
 
-// Two-way contact: a static wall stops a walking G1 (its proxy meets the wall, and the push comes
-// back to the robot), where without the wall it walks on past.
+// Two-way contact: a static wall stops a walking G1 (its contact slots carry the wall's box, which
+// its own body meets in MuJoCo), where without the wall it walks on past. And what a world tick
+// costs, with the wall near and without.
 TEST(HolonHumanoidTest, AWallStopsAG1) {
   if (!humanoid_runs())
     GTEST_SKIP() << "built without MuJoCo (CVC_WITH_MUJOCO)";
@@ -3270,18 +3773,23 @@ TEST(HolonHumanoidTest, AWallStopsAG1) {
     w.set_humanoid(g1_humanoid());
     w.add_avatar("A", at(0.0, 0.0, 0.0), true);
     double furthest = 0.0;
+    const auto t0 = std::chrono::steady_clock::now();
     for (int i = 0; i < 960; ++i) { // 8 s east at 0.6 m/s
       w.drive("A", toward(0.6, 0.0, 0.0));
       w.step();
       furthest = std::max(furthest, w.walker_of("A")->pelvis_position().x);
     }
-    return furthest;
+    const double ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    return std::make_pair(furthest, ms / 960.0);
   };
-  const double open = walk(false), walled = walk(true);
-  std::printf("humanoid: 8 s east: %.3f m in the open, %.3f m toward a wall at 2 m\n", open,
-              walled);
+  const auto [open, open_ms] = walk(false);
+  const auto [walled, walled_ms] = walk(true);
+  std::printf("humanoid: 8 s east: %.3f m in the open, %.3f m toward a wall at 2 m; %.3f ms a "
+              "world tick in the open, %.3f by the wall\n",
+              open, walled, open_ms, walled_ms);
   EXPECT_GT(open, 3.5);
-  EXPECT_LT(walled, 2.0 - 0.15) << "the proxy's half width short of the wall";
+  EXPECT_LT(walled, 2.0 - 0.1) << "the pelvis short of the wall: its body meets it";
 }
 
 // Two-way contact: a car (a 1200 kg block sliding on ice at 6 m/s) knocks a standing G1 over and
@@ -3340,6 +3848,532 @@ TEST(HolonHumanoidTest, ACarKnocksAG1Over) {
   EXPECT_LT(with.car_speed, alone.car_speed - 0.05) << "the robot's mass slowed the car";
   EXPECT_GT(with.car_speed, 3.0) << "a 35 kg robot, not a wall";
   EXPECT_TRUE(with.fell || with.moved > 1.0) << "the car knocked it over";
+}
+
+// --- contact with the world through the robot's contact slots (docs/MUJOCO.md) -------------------
+
+namespace {
+double len3(const vec3 &v) { return std::sqrt(v.x * v.x + v.y * v.y + v.z * v.z); }
+// What a robot's last drive gave BODY through its slots: the impulse summed into SUM, the largest
+// force into PEAK; whether it touched it.
+bool touched_body(const cvc::ariadne::avatar_world &w, const std::string &pid, std::uint32_t body,
+                  vec3 &sum, double &peak) {
+  bool any = false;
+  for (const auto &t : w.robot_touches(pid))
+    if (t.robot.empty() && t.body == body) {
+      sum = sum + t.impulse;
+      peak = std::max(peak, t.peak_force);
+      any = true;
+    }
+  return any;
+}
+} // namespace
+
+// A Jolt vehicle (the Humvee, 5 m/s, coasting in neutral) knocks a standing G1 over: the robot
+// meets the chassis in MuJoCo, its own body against the chassis box, and what its contacts gave
+// the chassis comes back to it in Jolt (world::add_outside_contact), so the vehicle is slowed by
+// the robot's mass and its step reports the touch as a contact. Without the robot the vehicle
+// coasts on. A fallen robot stands again where it fell, at rest in the vehicle's way, and is hit
+// again (each time it takes up to 35 kg at the vehicle's speed: about 0.07 m/s of it); what it
+// stood up inside of it does not meet until they part.
+TEST(HolonHumanoidTest, AJoltVehicleKnocksAG1Over) {
+  if (!humanoid_runs())
+    GTEST_SKIP() << "built without MuJoCo (CVC_WITH_MUJOCO)";
+  if (!cvc::physics::backend_available(cvc::physics::backend::jolt))
+    GTEST_SKIP() << "no Jolt backend in this build";
+  namespace ph = cvc::physics;
+  struct outcome {
+    double speed = 0.0, thrown = 0.0, peak = 0.0, mass = 0.0;
+    vec3 impulse;
+    bool fell = false, reported = false;
+  };
+  const auto hit = [](bool robot) {
+    cvc::ariadne::avatar_world w(1.0 / 120.0, g1_body());
+    w.set_statics({floor_at(0.0)});
+    w.set_humanoid(g1_humanoid());
+    w.add_avatar("A", at(0.0, 0.0, 0.0), true);
+    if (!robot)
+      w.remove_avatar("A");
+    const ph::vehicle_id v = w.world().add_vehicle(ph::vehicle_desc::humvee(), {-14.0, 0.0, 1.4});
+    const ph::body_id chassis = w.world().vehicle_state(v).chassis;
+    outcome o;
+    o.mass = ph::vehicle_desc::humvee().mass;
+    bool coasting = false;
+    double last_time = 0.0;
+    for (int i = 0; i < 720; ++i) { // 6 s: 5 m/s by about 2.5 s, the robot at about 3.6 s
+      const double speed = w.world().vehicle_state(v).speed;
+      coasting = coasting || speed >= 5.0;
+      if (coasting) {
+        ph::vehicle_controls c;
+        c.neutral = true;
+        w.world().set_controls(v, c);
+      } else {
+        w.world().drive(v, {0.0, 2.0});
+      }
+      if (robot) {
+        w.drive("A", toward(0.0, 0.0, 0.0));
+        const ph::g1_walker *g = w.walker_of("A");
+        if (g->time() < last_time)
+          o.fell = true; // it fell, and stood again where it fell
+        last_time = g->time();
+        o.thrown = std::max(o.thrown, g->pelvis_position().x);
+        touched_body(w, "A", chassis.value, o.impulse, o.peak);
+      }
+      w.step();
+      for (const ph::contact_event &e : w.world().contacts())
+        if (e.outside && (e.body_a == chassis || e.body_b == chassis))
+          o.reported = true;
+    }
+    o.speed = w.world().vehicle_state(v).speed;
+    return o;
+  };
+  const outcome alone = hit(false), with = hit(true);
+  std::printf(
+      "humanoid: a Humvee coasting at 5 m/s: %.4f m/s alone, %.4f m/s after the G1 (%.1f N s "
+      "on it, (%.1f, %.1f, %.1f), peak %.0f N); the G1 thrown %.2f m%s\n",
+      alone.speed, with.speed, len3(with.impulse), with.impulse.x, with.impulse.y, with.impulse.z,
+      with.peak, with.thrown, with.fell ? ", and fell" : "");
+  EXPECT_TRUE(with.reported) << "the vehicle's step reports the robot's touch";
+  EXPECT_FALSE(alone.reported);
+  EXPECT_LT(with.impulse.x, -20.0) << "the robot pushed back on the chassis";
+  EXPECT_LT(with.speed, alone.speed - 0.01) << "the robot's mass slowed the vehicle";
+  EXPECT_GT(with.speed, 0.6 * alone.speed) << "a 35 kg robot, not a wall";
+  EXPECT_TRUE(with.fell || with.thrown > 1.0) << "the vehicle knocked it over";
+  EXPECT_GT(with.peak, 200.0);
+}
+
+// A walking G1 pushes an 8 kg crate along the floor with its own body: its contacts give the crate
+// an impulse east, and the crate moves; the robot keeps its feet.
+TEST(HolonHumanoidTest, AG1PushesACrate) {
+  if (!humanoid_runs())
+    GTEST_SKIP() << "built without MuJoCo (CVC_WITH_MUJOCO)";
+  if (!cvc::physics::backend_available(cvc::physics::backend::jolt))
+    GTEST_SKIP() << "no Jolt backend in this build";
+  namespace ph = cvc::physics;
+  cvc::ariadne::avatar_world w(1.0 / 120.0, g1_body());
+  w.set_statics({floor_at(0.0)});
+  w.set_humanoid(g1_humanoid());
+  w.add_avatar("A", at(0.0, 0.0, 0.0), true);
+  drive_for(w, "A", toward(0.0, 0.0, 0.0), 60);
+  ph::material wood;
+  wood.name = "wood";
+  wood.friction = 0.4f;
+  ph::body_desc crate;
+  crate.shape = ph::box{vec3{0.25, 0.3, 0.25}};
+  crate.position = vec3{0.9, 0.0, 0.25};
+  crate.mass = 8.0;
+  crate.material = w.world().add_material(wood);
+  crate.allow_sleeping = false;
+  const ph::body_id id = w.world().add_body(crate);
+  vec3 impulse;
+  double peak = 0.0;
+  int touching = 0;
+  const auto t0 = std::chrono::steady_clock::now();
+  for (int i = 0; i < 720; ++i) { // 6 s east at 0.4 m/s
+    w.drive("A", toward(0.4, 0.0, 0.0));
+    if (touched_body(w, "A", id.value, impulse, peak))
+      ++touching;
+    w.step();
+  }
+  const double ms =
+      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() /
+      720.0;
+  const ph::body_state c = w.world().state(id);
+  const ph::g1_walker *g = w.walker_of("A");
+  std::printf("humanoid: a G1 pushing an 8 kg crate, 6 s: the crate %.2f m east, the robot %.2f m; "
+              "touching %d ticks, %.1f N s east, peak %.0f N; %.3f ms a world tick\n",
+              c.position.x - 0.9, g->pelvis_position().x, touching, impulse.x, peak, ms);
+  EXPECT_GT(touching, 60);
+  EXPECT_GT(impulse.x, 5.0);
+  EXPECT_GT(c.position.x, 0.9 + 0.5) << "pushed along";
+  EXPECT_GT(g->pelvis_position().x, 0.5);
+}
+
+// Two G1s walk into each other: each meets the other's links (their own geoms, with the links'
+// apparent masses) and neither passes through; what one's contacts gave the other's links pushes
+// those links over its next drive. The pair is resolved once a tick, by whichever drives first.
+// Set 0.1 m apart side to side, they may glance off and walk on past each other: passing beside
+// is not passing through.
+TEST(HolonHumanoidTest, TwoG1sCollide) {
+  if (!humanoid_runs())
+    GTEST_SKIP() << "built without MuJoCo (CVC_WITH_MUJOCO)";
+  if (!cvc::physics::backend_available(cvc::physics::backend::jolt))
+    GTEST_SKIP() << "no Jolt backend in this build";
+  cvc::ariadne::avatar_world w(1.0 / 120.0, g1_body());
+  w.set_statics({floor_at(0.0)});
+  w.set_humanoid(g1_humanoid());
+  w.add_avatar("A", at(-1.0, 0.05, 0.0), true);
+  body_state west = at(1.0, -0.05, 0.0);
+  west.rotation = cvc::physics::quat{0.0, 0.0, 0.0, 1.0}; // facing -x
+  w.add_avatar("B", west, true);
+  double nearest = 1e9, peak = 0.0;
+  int a_touches_b = 0, b_touches_a = 0;
+  vec3 on_b;
+  bool through = false;
+  double beside = -1.0; // how far apart side to side (m) they were when one first passed the other
+  for (int i = 0; i < 720; ++i) { // 6 s, each walking at the other at 0.5 m/s
+    w.drive("A", toward(0.5, 0.0, 0.0));
+    for (const auto &t : w.robot_touches("A"))
+      if (t.robot == "B") {
+        ++a_touches_b;
+        on_b = on_b + t.impulse;
+        peak = std::max(peak, t.peak_force);
+      }
+    w.drive("B", toward(-0.5, 0.0, std::acos(-1.0)));
+    for (const auto &t : w.robot_touches("B"))
+      if (t.robot == "A")
+        ++b_touches_a;
+    w.step();
+    const vec3 a = w.walker_of("A")->pelvis_position(), b = w.walker_of("B")->pelvis_position();
+    nearest = std::min(nearest, std::hypot(b.x - a.x, b.y - a.y));
+    if (b.x < a.x) {
+      if (beside < 0.0)
+        beside = std::abs(b.y - a.y);
+      // A G1 is 0.45 m across (Unitree's figure): nearer than that side to side, they overlap.
+      through = through || std::abs(b.y - a.y) < 0.45;
+    }
+  }
+  std::printf(
+      "humanoid: two G1s walking into each other, 6 s: the pelvises %.3f m apart at the "
+      "nearest; A met B's links on %d drives (%.1f N s on B, peak %.0f N), B met A's on %d; "
+      "%.3f m apart side to side as they passed (-1: they did not)\n",
+      nearest, a_touches_b, len3(on_b), peak, b_touches_a, beside);
+  EXPECT_GT(a_touches_b, 5) << "A drives first each tick, so A resolves the pair";
+  EXPECT_EQ(b_touches_a, 0) << "once a tick";
+  EXPECT_FALSE(through) << "neither walked through the other";
+  EXPECT_GT(nearest, 0.2);
+  EXPECT_GT(on_b.x, 1.0) << "A pushed B back east, the way B came";
+}
+
+namespace {
+// Flat ground of two surfaces (1 west of x = 1, 2 from it on), as a terrain body.
+std::shared_ptr<const cvc::height_field> asphalt_then_ice() {
+  constexpr int n = 81; // 40 m at 0.5 m
+  std::vector<float> h(static_cast<std::size_t>(n) * n, 0.0f);
+  std::vector<cvc::face_material_t> cells(static_cast<std::size_t>(n - 1) * (n - 1));
+  for (int r = 0; r < n - 1; ++r)
+    for (int c = 0; c < n - 1; ++c)
+      cells[static_cast<std::size_t>(r) * (n - 1) + c] = -20.0 + 0.5 * c >= 1.0 ? 2 : 1;
+  return std::make_shared<const cvc::height_field>(n, n, -20.0, -20.0, 0.5, 0.5, std::move(h),
+                                                   std::move(cells));
+}
+cvc::ariadne::avatar_static terrain_static(std::shared_ptr<const cvc::height_field> field) {
+  auto body = std::make_shared<cvc::physics::body_desc>();
+  body->shape = cvc::physics::terrain{std::move(field), {}, 0.005};
+  body->motion = cvc::physics::motion_type::static_;
+  cvc::ariadne::avatar_static t;
+  t.type = cvc::ariadne::avatar_static::kind::body;
+  t.body = body;
+  t.ground = true;
+  return t;
+}
+} // namespace
+
+// A wall of the world's statics meets the G1's own body, not its proxy: a building's face (a mesh
+// quad, one-sided, facing the robot) stops it with its hands and feet at the face. Its touches name
+// the wall (a static's surfaces, `fixed`).
+TEST(HolonHumanoidTest, AG1MeetsAMeshWallWithItsBody) {
+  if (!humanoid_runs())
+    GTEST_SKIP() << "built without MuJoCo (CVC_WITH_MUJOCO)";
+  if (!cvc::physics::backend_available(cvc::physics::backend::jolt))
+    GTEST_SKIP() << "no Jolt backend in this build";
+  cvc::ariadne::avatar_world w(1.0 / 120.0, g1_body());
+  auto face = std::make_shared<cvc::geometry>(); // x = 2, facing -x, 6 m wide, 2.5 m high
+  face->points() = {{{2.0, -3.0, 0.0}}, {{2.0, 3.0, 0.0}}, {{2.0, 3.0, 2.5}}, {{2.0, -3.0, 2.5}}};
+  face->quads().push_back({{0, 3, 2, 1}});
+  auto body = std::make_shared<cvc::physics::body_desc>();
+  body->shape = cvc::physics::mesh{face};
+  body->motion = cvc::physics::motion_type::static_;
+  cvc::ariadne::avatar_static s;
+  s.type = cvc::ariadne::avatar_static::kind::body;
+  s.body = body;
+  w.set_statics({floor_at(0.0), s});
+  w.set_humanoid(g1_humanoid());
+  w.add_avatar("A", at(0.0, 0.0, 0.0), true);
+  double furthest = 0.0, front = -1e9, pressed = 0.0;
+  int touching = 0;
+  for (int i = 0; i < 960; ++i) { // 8 s east at 0.6 m/s
+    w.drive("A", toward(0.6, 0.0, 0.0));
+    w.step();
+    const cvc::physics::g1_walker &g = *w.walker_of("A");
+    furthest = std::max(furthest, g.pelvis_position().x);
+    bool met = false;
+    for (const auto &t : w.robot_touches("A"))
+      if (t.fixed) {
+        met = true;
+        pressed += t.impulse.x;             // what the robot gave the wall, east
+        front = std::max(front, t.point.x); // where it met it
+      }
+    touching += met ? 1 : 0;
+  }
+  std::printf("humanoid: 8 s east into a mesh wall at x = 2: the pelvis %.3f m at most; its "
+              "contacts with the wall at x <= %.3f m; touching on %d ticks, %.1f N s on it\n",
+              furthest, front, touching, pressed);
+  EXPECT_GT(touching, 0) << "it met the wall in MuJoCo";
+  EXPECT_GT(front, 1.9) << "where it met it";
+  EXPECT_LT(front, 2.0 + 0.03) << "it meets the wall at its face";
+  EXPECT_GT(pressed, 0.0) << "it pushed the wall east";
+  EXPECT_LT(furthest, 2.0);
+  EXPECT_GT(furthest, 1.6) << "it walked up to the wall";
+}
+
+// A client predicts its own G1 among peers it only follows (kinematic avatars, moved to the
+// relay's poses): its robot meets a peer as the relay's does, a dynamic body of the avatar's
+// mass, so its walk into the peer stays near the relay's. A kinematic box in the peer's place (how
+// a client met its peers before) meets the robot as a wall, and the client's walk parts further
+// from the relay's. (The person's own drive holds it where it stands, at the relay too.)
+TEST(HolonHumanoidTest, AClientsG1MeetsAPeerAsTheRelayDoes) {
+  if (!humanoid_runs())
+    GTEST_SKIP() << "built without MuJoCo (CVC_WITH_MUJOCO)";
+  if (!cvc::physics::backend_available(cvc::physics::backend::jolt))
+    GTEST_SKIP() << "no Jolt backend in this build";
+  cvc::ariadne::avatar_kind person;
+  person.body = cvc::ariadne::avatar_body{}; // 70 kg, 0.5 m, 1.7 m
+  const int ticks = 600;                     // 5 s, east at 0.5 m/s into a person 1.2 m ahead
+  // The relay: the robot and the person, both its own.
+  std::vector<cvc::physics::body_state> peer;
+  std::vector<vec3> relay;
+  {
+    cvc::ariadne::avatar_world r(1.0 / 120.0, g1_body());
+    r.set_statics({floor_at(0.0)});
+    r.set_humanoid(g1_humanoid());
+    r.add_avatar("A", at(0.0, 0.0, 0.0), true);
+    r.add_avatar("P", at(1.2, 0.0, 0.0), true);
+    r.set_kind("P", person);
+    for (int i = 0; i < ticks; ++i) {
+      r.drive("A", toward(0.5, 0.0, 0.0));
+      r.drive("P", toward(0.0, 0.0, 0.0));
+      r.step();
+      peer.push_back(r.state("P"));
+      relay.push_back(r.walker_of("A")->pelvis_position());
+    }
+  }
+  // A client: its robot, and the person where the relay had it each tick.
+  const auto client = [&](bool as_avatar) {
+    cvc::ariadne::avatar_world c(1.0 / 120.0, g1_body());
+    c.set_statics({floor_at(0.0)});
+    c.set_humanoid(g1_humanoid());
+    c.add_avatar("A", at(0.0, 0.0, 0.0), true);
+    const double up = 0.5 * person.body.height;
+    if (as_avatar) {
+      c.add_avatar("P", at(1.2, 0.0, 0.0), false);
+      c.set_kind("P", person);
+    }
+    double apart = 0.0;
+    for (int i = 0; i < ticks; ++i) {
+      const cvc::physics::body_state &p = peer[static_cast<std::size_t>(i)];
+      if (as_avatar) {
+        c.move_kinematic("P", {p.position, p.rotation});
+      } else {
+        const vec3 half{0.5 * person.body.width, 0.5 * person.body.width, up};
+        c.hold_obstacle(1, half, {p.position + vec3{0.0, 0.0, up}, p.rotation});
+      }
+      c.drive("A", toward(0.5, 0.0, 0.0));
+      c.step();
+      const vec3 d = c.walker_of("A")->pelvis_position() - relay[static_cast<std::size_t>(i)];
+      apart = std::max(apart, std::hypot(d.x, d.y));
+    }
+    return apart;
+  };
+  const double followed = client(true), walled = client(false);
+  std::printf("humanoid: a client's G1 into a person 5 s: the person %.3f m on at the relay; the "
+              "robot %.4f m at most from the relay's (%.4f m meeting a kinematic box there)\n",
+              peer.back().position.x - 1.2, followed, walled);
+  EXPECT_LT(followed, 0.15) << "the client's robot walks as the relay's";
+  EXPECT_LT(followed, 0.75 * walled) << "closer than meeting the person as a wall";
+}
+
+// A client's G1 walks into a peer's G1 (another robot, a kinematic avatar on the client, moved
+// to the relay's poses) as the relay's does when it meets the peer by its links: the relay's
+// joint blocks posed on a stand-in (set_peer_joints). Met as a box of the model's mass instead (as
+// a client met a peer robot before), its walk parts further from the relay's. What is compared is
+// the meeting, until a quarter second after the relay's robots last touched: after it the two
+// walks part as any two walks a step apart do (a foot lands a little elsewhere, and the policy
+// answers), by an amount the build's rounding sets (in 6 s, 0.12 m on Windows, 0.39 m on Linux).
+// They glance off here; head on, held against each other for seconds, the stand-in does not give
+// as the relay's robot does (docs/MUJOCO.md, Not here yet).
+TEST(HolonHumanoidTest, AClientsG1MeetsAPeerRobotByItsLinks) {
+  if (!humanoid_runs())
+    GTEST_SKIP() << "built without MuJoCo (CVC_WITH_MUJOCO)";
+  if (!cvc::physics::backend_available(cvc::physics::backend::jolt))
+    GTEST_SKIP() << "no Jolt backend in this build";
+  const int ticks = 720; // 6 s, each walking at the other at 0.5 m/s
+  body_state west = at(1.0, -0.05, 0.0);
+  west.rotation = cvc::physics::quat{0.0, 0.0, 0.0, 1.0}; // facing -x
+  // The relay: both robots. B's feet after each tick, and its joint block before it (what A met:
+  // A drives first), and the last tick A touched B on.
+  std::vector<cvc::physics::body_state> feet;
+  std::vector<cvc::ariadne::humanoid_pose> blocks;
+  std::vector<vec3> relay;
+  int relay_met = 0, relay_last = -1;
+  {
+    cvc::ariadne::avatar_world r(1.0 / 120.0, g1_body());
+    r.set_statics({floor_at(0.0)});
+    r.set_humanoid(g1_humanoid());
+    r.add_avatar("A", at(-1.0, 0.05, 0.0), true);
+    r.add_avatar("B", west, true);
+    for (int i = 0; i < ticks; ++i) {
+      const cvc::physics::g1_walker &b = *r.walker_of("B");
+      cvc::ariadne::humanoid_pose p;
+      p.pelvis = b.pelvis_position() - r.state("B").position;
+      p.pelvis_rotation = b.pelvis_rotation();
+      const cvc::physics::g1_joints q = b.joint_angles();
+      p.joints.assign(q.begin(), q.end());
+      blocks.push_back(p);
+      r.drive("A", toward(0.5, 0.0, 0.0));
+      for (const auto &t : r.robot_touches("A"))
+        if (t.robot == "B") {
+          ++relay_met;
+          relay_last = i;
+        }
+      r.drive("B", toward(-0.5, 0.0, std::acos(-1.0)));
+      r.step();
+      feet.push_back(r.state("B"));
+      relay.push_back(r.walker_of("A")->pelvis_position());
+    }
+  }
+  ASSERT_GE(relay_last, 0) << "the relay's robots met";
+  const int meeting = relay_last + 30; // and a quarter second on
+  // A client: its robot, and B where the relay had it, with its joints or without. How far its
+  // robot was from the relay's at most through the meeting, and in all 6 s.
+  struct parted {
+    double meeting = 0.0, all = 0.0;
+  };
+  const auto client = [&](bool joints, int &met) {
+    cvc::ariadne::avatar_world c(1.0 / 120.0, g1_body());
+    c.set_statics({floor_at(0.0)});
+    c.set_humanoid(g1_humanoid());
+    c.add_avatar("A", at(-1.0, 0.05, 0.0), true);
+    c.add_avatar("B", west, false);
+    parted apart;
+    met = 0;
+    for (int i = 0; i < ticks; ++i) {
+      const cvc::physics::body_state &b = feet[static_cast<std::size_t>(i)];
+      c.move_kinematic("B", {b.position, b.rotation});
+      if (joints)
+        c.set_peer_joints("B", blocks[static_cast<std::size_t>(i)]);
+      c.drive("A", toward(0.5, 0.0, 0.0));
+      for (const auto &t : c.robot_touches("A"))
+        met += t.robot == "B" ? 1 : 0;
+      c.step();
+      const vec3 d = c.walker_of("A")->pelvis_position() - relay[static_cast<std::size_t>(i)];
+      const double off = std::hypot(d.x, d.y);
+      if (i <= meeting)
+        apart.meeting = std::max(apart.meeting, off);
+      apart.all = std::max(apart.all, off);
+    }
+    return apart;
+  };
+  int linked_met = 0, boxed_met = 0;
+  const parted linked = client(true, linked_met), boxed = client(false, boxed_met);
+  std::printf("humanoid: a client's G1 into a peer's G1: the robot %.4f m at most from the "
+              "relay's through the meeting (%.2f s) meeting its links (on %d drives; the relay's "
+              "on %d), %.4f m meeting its box; in all 6 s, %.4f m and %.4f m\n",
+              linked.meeting, (meeting + 1) / 120.0, linked_met, relay_met, boxed.meeting,
+              linked.all, boxed.all);
+  EXPECT_GT(linked_met, 0) << "it met the peer's links";
+  EXPECT_LT(linked.meeting, 0.05) << "the client's robot meets the peer as the relay's does";
+  EXPECT_LT(linked.meeting, 0.25 * boxed.meeting) << "nearer the relay's than meeting a box";
+}
+
+// The robot's ground friction is the world's materials: its terrain's surfaces named, each cell
+// slides on the friction its material has now (a rain's wetness too), and a G1 walking from
+// asphalt onto ice slips there.
+TEST(HolonHumanoidTest, AG1SlipsOnTheIceItsWorldNames) {
+  if (!humanoid_runs())
+    GTEST_SKIP() << "built without MuJoCo (CVC_WITH_MUJOCO)";
+  if (!cvc::physics::backend_available(cvc::physics::backend::jolt))
+    GTEST_SKIP() << "no Jolt backend in this build";
+  namespace ph = cvc::physics;
+  const auto field = asphalt_then_ice();
+  struct outcome {
+    double reached = 0.0;
+    bool fell = false;
+    std::vector<double> table, wet;
+  };
+  const auto walk = [&field](bool ice) {
+    cvc::ariadne::avatar_world w(1.0 / 120.0, g1_body());
+    ph::material asphalt, east;
+    asphalt.name = "asphalt";
+    asphalt.friction = 0.9f;
+    east.name = ice ? "ice" : "asphalt east";
+    east.friction = ice ? 0.08f : 0.9f;
+    const ph::material_id a = w.world().add_material(asphalt);
+    const ph::material_id e = w.world().add_material(east);
+    cvc::ariadne::avatar_static t = terrain_static(field); // its cells' surfaces in this world
+    auto body = std::make_shared<ph::body_desc>(*t.body);
+    std::get<ph::terrain>(body->shape).materials = {0, a, e};
+    t.body = body;
+    w.set_statics({t});
+    cvc::ariadne::avatar_humanoid h = g1_humanoid();
+    h.terrain = field;
+    h.terrain_surfaces = {"", "asphalt", east.name};
+    w.set_humanoid(h);
+    w.add_avatar("A", at(-0.5, 0.0, 0.0), true);
+    outcome o;
+    w.drive("A", toward(0.0, 0.0, 0.0));
+    w.step();
+    o.table = w.walker_of("A")->robot().ground_friction();
+    ph::material wet = east;
+    wet.friction = east.friction * 0.5f;
+    w.world().set_material(e, wet);
+    w.drive("A", toward(0.0, 0.0, 0.0));
+    w.step();
+    o.wet = w.walker_of("A")->robot().ground_friction();
+    w.world().set_material(e, east);
+    double last_time = 0.0;
+    for (int i = 0; i < 840; ++i) { // 7 s east at 0.5 m/s
+      w.drive("A", toward(0.5, 0.0, 0.0));
+      const ph::g1_walker *g = w.walker_of("A");
+      if (g->time() < last_time)
+        o.fell = true;
+      last_time = g->time();
+      if (!o.fell)
+        o.reached = std::max(o.reached, g->pelvis_position().x);
+      w.step();
+    }
+    return o;
+  };
+  const outcome dry = walk(false), icy = walk(true);
+  std::printf("humanoid: 7 s east from asphalt: %.2f m%s on asphalt all the way, %.2f m%s onto "
+              "ice at x = 1\n",
+              dry.reached, dry.fell ? " (fell)" : "", icy.reached, icy.fell ? " (fell)" : "");
+  ASSERT_EQ(icy.table.size(), 3u);
+  EXPECT_TRUE(std::isnan(icy.table[0])) << "surface 0, the default: the model's own";
+  EXPECT_NEAR(icy.table[1], 0.9, 1e-6);
+  EXPECT_NEAR(icy.table[2], 0.08, 1e-6);
+  ASSERT_EQ(icy.wet.size(), 3u);
+  EXPECT_NEAR(icy.wet[2], 0.04, 1e-6) << "the material's friction now";
+  EXPECT_FALSE(dry.fell);
+  EXPECT_GT(dry.reached, 2.5);
+  EXPECT_TRUE(icy.fell || icy.reached < dry.reached - 0.3) << "it slipped on the ice";
+}
+
+// A holon gives its robots the terrain's surfaces: a terrain body of the room's statics whose
+// material is ice slides the robot's feet on ice.
+TEST(HolonHumanoidTest, AHolonGivesItsRobotsTheTerrainsMaterials) {
+  if (!humanoid_runs())
+    GTEST_SKIP() << "built without MuJoCo (CVC_WITH_MUJOCO)";
+  holon server(holon_role::server, humanoid_config());
+  if (!server.physics())
+    GTEST_SKIP() << "no Jolt backend in this build";
+  constexpr int n = 41;
+  const auto field = std::make_shared<const cvc::height_field>(
+      n, n, -10.0, -10.0, 0.5, 0.5, std::vector<float>(static_cast<std::size_t>(n) * n, 0.0f));
+  cvc::ariadne::avatar_static t = terrain_static(field);
+  auto ice = std::make_shared<cvc::physics::material>();
+  ice->name = "ice";
+  ice->friction = 0.08f;
+  t.material = ice;
+  server.set_statics({t}, 1);
+  server.add_participant("A", false, at(0.0, 0.0, 0.0));
+  run(server, 2);
+  const cvc::physics::g1_walker *g = server.walker("A");
+  ASSERT_NE(g, nullptr);
+  const std::vector<double> &mu = g->robot().ground_friction();
+  ASSERT_EQ(mu.size(), 1u) << "one surface, the body's own";
+  EXPECT_NEAR(mu[0], 0.08, 1e-6);
+  EXPECT_NEAR(g->robot().ground_friction_at(3.0, 2.0), 0.08, 1e-6);
 }
 
 // Where a host finds the robot's model: its own setting, else CVC_MUJOCO_MENAGERIE, else the
@@ -3854,4 +4888,77 @@ TEST(HumanoidSkinTest, ASkinMovesWithTheBodiesCarryingIt) {
   h2.joints.pop_back();
   EXPECT_FALSE(cvc::ariadne::pose_humanoid_skin(s, h2, feet1, xyz, nrm, &why));
   EXPECT_EQ(xyz, kept);
+}
+
+// Each controller may have its own policy (world_rules::policy_of): an avatar on it moves no
+// faster than its max_speed and spends from its own reserve, while one on the room's person
+// moves and spends under the room's. A change to its policy, at once or at its tick, retunes its
+// reserve: a full one stays full, any other is cut to the new reserve_max.
+TEST(HolonEnergyTest, EachControllerMovesAndSpendsUnderItsOwnPolicy) {
+  holon_config cfg = physics_config();
+  cvc::ariadne::world_rules &r = cfg.rules;
+  cvc::ariadne::avatar_controller jog{"jog@2", "walker", 2, {{"walk_speed", 1.0}}};
+  jog.policy.max_speed = 1.0;
+  jog.policy.reserve_max = 800.0;
+  jog.policy.refill_rest = jog.policy.refill_walk = jog.policy.refill_run = 0.0;
+  jog.policy.refill_exhausted = 0.0;
+  r.controllers.push_back(jog);
+  cvc::ariadne::avatar_archetype jogger;
+  jogger.id = "jogger";
+  jogger.controllers = {"jog@2"};
+  r.archetypes.push_back(jogger);
+  holon server(holon_role::server, cfg);
+  if (!server.physics())
+    GTEST_SKIP() << "no Jolt backend in this build";
+  ASSERT_EQ(cvc::ariadne::check_world_rules(server.rules()), "");
+  server.set_statics(open_floor(), 1);
+  server.add_participant("A", false, at(-190.0, 5.0));
+  server.add_participant("B", false, at(-190.0, -5.0));
+  std::string why;
+  ASSERT_TRUE(server.set_archetype("B", "jogger", &why)) << why;
+  run(server, 12);
+  EXPECT_EQ(server.policy_of("A").max_speed, server.rules().policy.max_speed);
+  EXPECT_EQ(server.policy_of("B").max_speed, 1.0);
+  EXPECT_EQ(server.energy_policy("A").reserve_max, server.rules().policy.energy.reserve_max);
+  EXPECT_EQ(server.energy_policy("B").reserve_max, 800.0);
+  EXPECT_DOUBLE_EQ(reserve(server, "A"), server.rules().policy.energy.reserve_max) << "rested";
+  EXPECT_DOUBLE_EQ(reserve(server, "B"), 800.0) << "a full reserve, its controller's";
+
+  const std::uint64_t vetoes = server.vetoes();
+  server.set_intent("A", avatar_intent{vec3{3.0, 0.0, 0.0}});
+  server.set_intent("B", avatar_intent{vec3{3.0, 0.0, 0.0}});
+  EXPECT_EQ(server.vetoes(), vetoes + 1) << "B's 3 m/s is over its controller's max_speed";
+  run(server, 240); // 2 s
+  std::printf("policy: 2 s at 3 m/s asked: the room's person %.2f m/s, the jogger %.2f m/s, "
+              "reserves %.0f J and %.0f J\n",
+              speed(server, "A"), speed(server, "B"), reserve(server, "A"), reserve(server, "B"));
+  EXPECT_GT(speed(server, "A"), 2.5) << "the room's 5 m/s lets A go 3";
+  EXPECT_LT(speed(server, "B"), 1.1) << "B goes no faster than its 1 m/s";
+  EXPECT_GT(speed(server, "B"), 0.8);
+  cvc::ariadne::avatar_energy b;
+  ASSERT_TRUE(server.energy("B", b));
+  EXPECT_LT(b.reserve, 800.0) << "B spends from its own reserve, with no rest power";
+  EXPECT_NEAR(b.ledger.residual(b.reserve), 0.0, 1e-6) << "and its books balance";
+
+  // Its policy changed while it runs: the cut is booked.
+  std::vector<cvc::ariadne::avatar_controller> cs = server.rules().controllers;
+  for (cvc::ariadne::avatar_controller &c : cs)
+    if (c.id == "jog@2")
+      c.policy.reserve_max = 100.0;
+  server.set_controllers(cs);
+  run(server, 1);
+  EXPECT_EQ(server.energy_policy("B").reserve_max, 100.0);
+  ASSERT_TRUE(server.energy("B", b));
+  EXPECT_LE(b.reserve, 100.0);
+  EXPECT_NEAR(b.ledger.residual(b.reserve), 0.0, 1e-6) << "a cut is a correction";
+  EXPECT_EQ(server.energy_policy("A").reserve_max, server.rules().policy.energy.reserve_max)
+      << "A's is the room's still";
+  // Its own policy dropped: B spends under the room's again, its reserve cut to it (no more than
+  // the room's full one).
+  for (cvc::ariadne::avatar_controller &c : cs)
+    if (c.id == "jog@2")
+      c.policy = {};
+  server.set_controllers(cs);
+  run(server, 1);
+  EXPECT_EQ(server.energy_policy("B"), server.rules().policy.energy);
 }

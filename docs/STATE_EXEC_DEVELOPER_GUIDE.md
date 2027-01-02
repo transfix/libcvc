@@ -114,9 +114,9 @@ The full syntax (literals, escapes, Unicode rules) is specified in
 | Float | `3.14`, `1e-5` | `double` |
 | String | `"hello"` | `std::string` |
 | Bytes | `b"\x00\xff"` | `bytes_value` |
-| Boolean | `true`, `#t` (`false` and `#f` read as nil) | `bool` |
+| Boolean | `true`, `#t`, `false`, `#f` | `bool` |
 | Symbol | `x`, `my-func` | `symbol` |
-| Nil | `nil`, `false`, `#f` | `std::monostate` |
+| Nil | `nil` | `std::monostate` |
 | List | `(1 2 3)` | `list_ptr` |
 
 ### Special Forms
@@ -126,6 +126,8 @@ The full syntax (literals, escapes, Unicode rules) is specified in
 | `set` | `(set x 42)` | Bind a variable |
 | `<-` | `(<- place value)` | Assign: a name as `set` does, a state node typed, or a list or dict element. Returns the value; see [Places](#places-----and-ref) |
 | `<<-` | `(<<- name value)` | Assign `name` in the nearest enclosing scope that binds it, not this one |
+| `++`, `--` | `(++ place)`, `++x` | Add or subtract 1 at a place `<-` writes; returns the new value ([Increment and decrement](STATE_EXEC_GRAMMAR.md#increment-and-decrement)) |
+| `post++`, `post--` | `(post++ place)`, `x++` | The same; returns the old value |
 | `ref` | `(ref seg ...)` | The state node at the path its segments join to, read typed: an `int` node is an int. `@path` is `(ref "path")` |
 | `defun` | `(defun name (params...) body...)` | Define a named function |
 | `lambda` | `(lambda (x y) (+ x y))` | Anonymous function |
@@ -163,19 +165,23 @@ form and `if` dropped forms after its else branch, silently; scripts that wrappe
 | Place | Example | Stands for |
 |-------|---------|------------|
 | a name | `(<- x 5)` | `(set x 5)`: binds `x` in this scope |
-| a state path | `(<- "ui.page" 2)` | `(state-put "ui.page" 2)` |
+| `@path` | `(<- @ui.page 2)` | `(state-put "ui.page" 2)` |
+| `@path` with `{ }` segments | `(<- @t.row.{i} 0)` | `(state-put "t.row.<i>" 0)` |
 | `(ref seg ...)` | `(<- (ref "t" "row" i) 0)` | `(state-put "t.row.<i>" 0)` |
-| `@path` | `(<- @t.row.3 0)` | `(state-put "t.row.3" 0)` |
+| `x[i, ...]`, `(at x i ...)` | `(<- row[0] 1)`, `(<- cfg["w"] 640)` | `(set-at row 0 1)`: `set-nth` on a list, `set-attr` on a dict |
 | `(nth xs i)` | `(<- (nth row 0) 1)` | `(set-nth row 0 1)` |
 | `(get-attr d k)` | `(<- (get-attr cfg "w") 640)` | `(set-attr cfg "w" 640)` |
+
+A string is not a place: `(<- "ui.page" 2)` is a `TypeError` that says to write `@ui.page`
+(Joe, 2026-12-20; until then it wrote the node).
 
 `(ref seg ...)` reads the node at the path its segments join to: `(ref "t" "row" 3)` reads
 `t.row.3`. A segment is a string or an integer. It stands for `(state-ref PATH)`, and a missing
 node is nil.
 
 ```lisp
-(<- "app.count" 0)                   ; an int node
-(<- "app.count" (+ (ref "app.count") 1))
+(<- @app.count 0)                    ; an int node
+(<- (ref "app.count") (+ (ref "app.count") 1))
 (ref "app.count")                    ;; => 1, an int: no (int ...) needed
 (<- (ref "app" "rows" 2) "third")    ; app.rows.2
 (defun bump () (<<- calls (+ calls 1)))
@@ -183,9 +189,9 @@ node is nil.
 
 **`@path`** is the reader's shorthand for `ref`: `@app.count` reads as `(ref "app.count")`.
 The token after `@` is the path as written, so `@42` is `(ref "42")`. A path that isn't one token
-is a string, `@"a b"`, and a computed one is a list, `@(f x)`. Joining segments, or reading a path
-held in a variable, stays `(ref ...)`: `@p` reads the node named `p`. `@` must touch what follows
-it. In an `.ari` field, YAML refuses a value that starts with `@`, so quote it:
+is a string, `@"a b"`, and a computed one is a list, `@(f x)`. A segment in braces is a value:
+`@t.row.{i}` is `(ref "t.row" i)`, and `@{p}` reads the node whose path is in `p` (`@p` reads the
+node named `p`). `@` must touch what follows it. In an `.ari` field, YAML refuses a value that starts with `@`, so quote it:
 `visible_when: '@ui.flag'`.
 [STATE_EXEC_GRAMMAR.md](STATE_EXEC_GRAMMAR.md#state-references) has the rules.
 
@@ -197,7 +203,7 @@ it. In an `.ari` field, YAML refuses a value that starts with `@`, so quote it:
 **Typed state.** `state-put` writes text and type together, where `state-set` stores text. A
 node keeps its type when the new value fits it: an int in an integer or float node, a float in
 a float node, a bool in a `bool` node, a one-character string in a `char` node. In a `bool`
-node, nil (which `false` and `#f` read as) is false. Otherwise the node takes the value's own
+node, nil is false too. Otherwise the node takes the value's own
 type:
 
 - an int is `int`, or `int64` beyond an `int`;
@@ -227,7 +233,7 @@ instead.
 
 **What the forms call.** A state place calls `state-put` and `ref` calls `state-ref`, as the
 environment binds them. Each form takes exactly the steps of the call it stands for. An
-environment that doesn't bind the function has no such form: `(<- "a" 1)` there is a
+environment that doesn't bind the function has no such form: `(<- @a 1)` there is a
 `NameError` (`<-: calls state-put, which isn't bound here`). Sandboxes therefore keep their
 rules:
 
@@ -242,18 +248,34 @@ In the clew dialect, `x <- v` on a line reads as `(<- x v)`
 ### Built-in Functions
 
 **Arithmetic:** `+`, `-`, `*`, `/`, `%`
+**Bits:** `bit-and`, `bit-or`, `bit-xor` (two or more ints), `bit-not`, `shift-left`, `shift-right`
+(an int and a shift of 0 to 63), on ints as 64-bit two's complement. `shift-right` keeps the sign
+(it rounds down); `shift-left` drops the bits past 64. A float is a `TypeError`
 **Comparison:** `<`, `>`, `<=`, `>=`, `=`, `!=` (`<` and the rest by exact value, an int against a
 float too, and false with NaN)
 **Logic:** `not`, `and`, `or`
-**String:** `str` (convert to string), `str-concat`, `url-encode`, `url-decode`
+**String:** `str` (convert to string), `str-concat`, `str-fmt` ([below](#type-conversion)),
+`url-encode`, `url-decode`
 **JSON:** `json-parse`, `json-encode` ([below](#json))
 **Code:** `parse` (text to code; `(parse text "clew")` reads clew, [CLEW.md](CLEW.md)), `unparse`
 (code to text that reads back, as s-expressions or clew: `(unparse code "clew")`;
 [STATE_EXEC_GRAMMAR.md](STATE_EXEC_GRAMMAR.md#printing))
-**List:** `list`, `car`, `cdr`, `cons`, `nth`, `set-nth`, `length`, `append`, `slice`, `del-nth`
+**Join:** `..` joins two or more strings, lists or byte strings of one kind into a new one, or
+merges dicts, and converts nothing: `(.. "a" "b")` is `"ab"`, `(.. (list 1) (list 2))` is `(1 2)`,
+and `(.. "n=" 5)` is a `TypeError`. A dict merge keeps each key where it first appeared, with the
+last dict's value for it: `(.. (dict "w" 1 "h" 2) (dict "h" 3))` holds `"w"` 1, then `"h"` 3. No argument
+changes, and a list or dict inside one is shared, not copied. Clew writes it infix, `"a" .. "b"` ([CLEW.md](CLEW.md#operators)); `str-concat`
+converts its arguments
+**List:** `list`, `car`, `cdr`, `cons`, `nth`, `set-nth`, `length`, `append`, `slice`, `del-nth`.
+`(append l x)` adds `x` to the end of `l` in place, as one element, and gives `l`, as Python's
+`list.append` does. A list `x` is one element: `(append (list 1) (list 2 3))` is `(1 (2 3))`.
+To join lists, `(collections.flatten (list a b))` ([below](#module-collections-13-functions)).
 **Dict:** `dict`, `get-attr`, `set-attr`, `del-attr`
+**Steps:** `(incr-at x i ... delta)` adds `delta` to the number at `x[i ...]`, stores the sum
+there as `set-at` does and returns it; `fetch-incr-at` returns the number that was there.
+`++x[i]` and `x[i]++` call them.
 **Type:** `is-null`, `is-list`, `type-of`, `generator?`, `is-int`, `is-float`, `is-string`
-**Conversion:** `int` (to integer), `float` (to float)
+**Conversion:** `int` (to integer), `float` (to float), `bool` (to a bool, as C converts)
 **I/O:** `print`
 **Generator:** `generator`, `next`, `range`, `collect`, `gen-done?`
 **OOP:** `send` (method dispatch), `apply`
@@ -307,10 +329,14 @@ function alike. A DSL function runs as the program's own frames on the same eval
 
 - `and` and `or` short-circuit: `(and (net-auth-has? "txwtf") (load-home))` runs `load-home` only
   with a credential. Until 2026-10 they were plain functions and evaluated every argument.
-- `false` and `#f` read as nil, and `(not true)` is the bool false. Both are falsy.
-- `str` prints its argument as `print` would, so a string comes back quoted: `(str "abc")` is
-  `"\"abc\""`. To join text, pass the strings to `str-concat` as they are:
-  `(str-concat "id=" s)`.
+- `false` and `#f` are the bool false, and `nil` is no value: `(= #f nil)` is false, and
+  `(is-null #f)` is false. A condition takes both as false (`if`, `when`, `and`, `or`, `not`),
+  and so does `(bool x)`. Until 2026-12 the reader read `#f` and `false` as nil.
+- `str` of a string is the string itself: `(str "abc")` is `"abc"`. Until 2026-12 it came back
+  quoted, as `print` shows it; `(unparse s)` still gives that form. A list's strings print quoted
+  either way: `(str (list "a"))` is `"(\"a\")"`.
+- `(int s)` and `(float s)` read the whole string: `(int "12abc")` is a `ValueError`. Until 2026-12
+  they read what they could, so it was 12, and `(int "0xFF")` was 0.
 - `/` always gives a float: `(/ 7 2)` is `3.5`, and `(/ 6 3)` is the float 2 (`is-float` is true;
   it prints as `2`). For a whole quotient use `(math.floor (/ 7 2))` (`3`, an int) or
   `(int (/ 7 2))`, which truncates toward zero; `%` is the remainder.
@@ -318,7 +344,7 @@ function alike. A DSL function runs as the program's own frames on the same eval
   scope's `x` (§12.11).
 - `ref` and `<-` on a state path read and write typed values; `state-get` and `state-set` read
   and write text. `(state-set "n" 10)` makes a text node, so `(ref "n")` is `"10"`, while
-  `(<- "n" 10)` makes an `int` node, so `(ref "n")` is `10`. `@n` is `(ref "n")`, so the same
+  `(<- @n 10)` makes an `int` node, so `(ref "n")` is `10`. `@n` is `(ref "n")`, so the same
   holds for it.
 - `collections.map`, `filter` and `reduce` take the list first, then the function:
   `(collections.map (list 1 2 3) (lambda (x) (* x x)))`.
@@ -329,12 +355,29 @@ function alike. A DSL function runs as the program's own frames on the same eval
 ;; Convert to integer — truncates floats, parses strings
 (int 3.7)       ;; => 3
 (int "123")     ;; => 123
+(int "0xFF")    ;; => 255: the reader's number syntax (0x, 0o, 0b, exponents)
+(int " 42\n")   ;; => 42: spaces around the number are skipped
+(int "08")      ;; => 8: leading zeros are decimal in text (a date's or a time's part)
+(int "2.5")     ;; => 2, as (int 2.5)
 (int true)      ;; => 1
 
 ;; Convert to float — widens integers, parses strings
 (float 5)       ;; => 5.0
 (float "3.14")  ;; => 3.14
+(float "inf")   ;; => inf
 (float true)    ;; => 1.0
+
+;; Convert to bool — as C does, and a bool's own text reads back as that bool
+(bool 0)        ;; => #f
+(bool "")       ;; => #f
+(bool "#f")     ;; => #f  ("false" too; any other non-empty string is #t)
+(bool (list))   ;; => #f
+
+;; Convert to string — a string is itself; anything else prints as the reader reads it back
+(str 42)        ;; => "42"
+(str 0.1)       ;; => "0.1": a float's shortest exact text
+(str #f)        ;; => "#f"
+(str "abc")     ;; => "abc"
 
 ;; Type predicates
 (is-int 42)       ;; => true
@@ -345,7 +388,25 @@ function alike. A DSL function runs as the program's own frames on the same eval
 (is-string 42)    ;; => false
 ```
 
-Conversion errors throw a runtime error (e.g., `(int "abc")` fails).
+Conversion errors throw a runtime error (e.g., `(int "abc")` fails, and so does `(int nan)` or
+an int of a float outside the int range).
+
+Text goes through `str` and back unchanged: `(int (str n))` is `n`, `(float (str x))` is `x`
+(NaN aside, which equals nothing), `(bool (str b))` is `b`, and `(str (str s))` is `s`.
+
+`(str-fmt format arg...)` puts its arguments into `format` at `%0`, `%1` and on (counted from 0,
+as `nth` counts), each as `str` writes it:
+
+```lisp
+(str-fmt "%0 of %1 (%2%%)" 3 4 75)   ;; => "3 of 4 (75%)"
+(str-fmt "%1, %0" "Ada" "Lovelace")  ;; => "Lovelace, Ada"
+(str-fmt "50% done")                 ;; => "50% done"
+```
+
+`%%` is a `%`, and a `%` not followed by a digit stays as written. A marker can repeat, and an
+argument no marker names is left out. A marker past the last argument is a `ValueError`. The
+markers don't use braces: a `.ari` template replaces `{name}` with its `include:` arguments
+before the program is read.
 
 #### JSON
 
@@ -389,7 +450,7 @@ document is read or written a slice per step.
   generator or data object, and a `ValueError` for `nan` or an infinity, or a list or dict that
   contains itself. A value held twice is written twice. The indent is `true` (2 spaces), `nil`
   or 0 (compact), or 1 to 10 spaces.
-- **`false` reads as nil** in source, and nil encodes as `null`. The bool false is `(not true)`.
+- **`false` and `#f` encode as `false`**, and nil as `null`.
 - **Limits.** What `json-parse` builds and what `json-encode` writes are held to the per-call
   allocation limit (`limits.max_alloc_bytes`, a `MemoryError` past it).
 
@@ -413,18 +474,18 @@ printer writes it (`(unparse code "clew")`, `cvc exec --print clew`).
 ```clew printed
 begin
   defun fact (n)
-    if (<= n 1)
+    if n <= 1
       1
-      * n (fact (- n 1))
+      n * (fact (- n 1))
   fact 10
 ```
 
 ```lisp
-;; Map over a list using for-loop
+;; Map over a list using for-loop: append adds each square as one element
 (begin
   (set result (list))
   (for x (list 1 2 3 4 5)
-    (set result (append result (list (* x x)))))
+    (set result (append result (* x x))))
   result)
 ;; => (1 4 9 16 25)
 ```
@@ -433,7 +494,7 @@ begin
 begin
   set result (list)
   for x (list 1 2 3 4 5)
-    set result (append result (list (* x x)))
+    set result (append result (* x x))
   result
 ```
 
@@ -1072,6 +1133,29 @@ sync `scheduler` has no runs.
 
 Sliced data work ([Sliced work](#sliced-work), `data.step_nodes`) is another thing again: deep-data
 work split into data steps.
+
+**How a slice ends** (`cvc/state/state_exec/activation.h`, W-1). Three things run a slice at a time,
+and each reports the end in the same words, a `poll_result`:
+- a pick on the async scheduler, for its process: `async_scheduler::last_poll()` and
+  `last_poll_pid()`, read after `sync_step()` or a run;
+- an engine's activation: `ScriptActivation::poll(slice)`, which is `step(slice)` and then
+  `ScriptSlice::outcome()`;
+- a guest's export call: `Call::poll(gas)` (`src/ariadne_wasm/guest_runtime.h`), whose `Call::State`
+  is `poll_state`.
+
+| `poll_state` | A pick's process | An engine's slice | A guest's call |
+|---|---|---|---|
+| `sliced` | ready or running: more to do | none of finish, yield, await or call | its gas ran out |
+| `waiting` | waiting or paused | yield_frame, await or call | an async import is pending |
+| `done` | terminated | finish | it returned |
+| `trapped` | failed or killed | `step()` threw | it trapped |
+
+A waiting end carries what it waits on (`poll_wait`): `frame` (a yield, `(await #f)`), `future`
+(an engine's await), `call` (an engine's call), `message` (`msg-recv`), `timer` (`sleep`), `lock`
+(`with-lock`), or `other`. `steps` is what the slice charged, in DSL steps: a pick's is what
+`run()` counts for it, a run's whole length. A guest's poll counts gas instead, and the engine
+converts at `wasm_gas_per_step`. Reporting changes nothing about how any of them runs: an Ariadne
+lane still runs a DSL process a step a pick.
 
 ### Execution Groups and the Pool
 
@@ -1924,7 +2008,11 @@ auto results = sched.run();
 From the DSL, `(fork)` forks the process running it: it returns the child's pid in the parent and
 0 in the child, and the child has the parent's owner, so a host reaping the owner's processes
 (`kill_owner`) reaps it too. Inside `with-lock` it raises `LockError` (the child would run in a
-section it doesn't hold).
+section it doesn't hold). Inside a native function's data job it raises `RuntimeError` with
+`reason` `"data-job"`: a job that calls `fork` from its own step, as a host's script slice can, or
+a generator's body that forks. The call at the top of the process's stack waits on that job, which
+lives on the native stack, so a child could not finish it. Both schedulers' `fork(pid)` return -1
+there too, for a host's code that forks the stepping process from inside a job.
 
 ### Signals
 
@@ -2031,24 +2119,29 @@ Coordinator migration does not carry it yet (section 9).
 
 **A frame budget several processes share: `frame_account`.** `execute_options::account` gives a
 process a `frame_account` (process.h): the steps and seconds of evaluation it and the others given
-the same account may use between two frame boundaries, and the memory they may hold. A spawned or
-forked child keeps its parent's. The async scheduler charges each step's steps and seconds to
-the account and ends a run (Stage S) at its limit. Once the account is spent, each of its
-processes parks at its next pick, or right after the step that spent it, as `(await)` parks it
-(`awaiting_frame`), and it is never killed for it. `wake_awaiting()`, which a driver calls once a
-frame, starts a new frame on every account the scheduler has seen before it readies them.
-`memory` is the host's to write: the scheduler measures the heap share (heap.h) of a process whose
-account has a memory cap, with no limit of its own (`process::measures_heap`), and past the cap
-the account is spent until the host's sum comes back under. The limits can change at any time,
-from any thread. An Ariadne mount's budget is one (docs/roadmap/ARIADNE_SHELL.md 4.11). The sync
-scheduler ignores it, and a snapshot does not carry it.
+the same account may use between two frame boundaries, and the memory they may hold. A child that
+`spawn` or `fork` makes keeps its parent's. A `spawn-isolated` child has none (S3-Q4), so the
+parent's budget doesn't reach it; its own caps (section 7) still do. The async scheduler charges
+each step's steps and seconds to the account and ends a run (Stage S) at its limit. Once the
+account is spent, each of its processes parks at its next pick, or right after the step that
+spent it, as `(await)` parks it (`awaiting_frame`), and it is never killed for it.
+`wake_awaiting()`, which a driver calls once a frame, starts a new frame on every account the
+scheduler has seen before it readies them. `memory` is the host's to write: the scheduler
+measures the heap share (heap.h) of a process whose account has a memory cap, with no limit of its
+own (`process::measures_heap`), and past the cap the account is spent until the host's sum comes
+back under. The limits can change at any time, from any thread. An Ariadne mount's budget is one
+(docs/roadmap/ARIADNE_SHELL.md 4.11). The sync scheduler ignores it, and a snapshot does not
+carry it.
 
 **What a spawned child sees.** A child always keeps its parent's `owner`, so a host that reaps
-a document's processes with `kill_owner` reaps its children too. Its environment depends on the
-host (docs/STATE_EXEC_THREADED.md 4.15):
+a document's processes with `kill_owner` reaps its children too, and its parent's caps (section
+7). Its environment depends on the host (docs/STATE_EXEC_THREADED.md 4.15):
 
 - With no spawn context, the child gets the bare builtins: no intrinsics, so `(state-get ...)`
   in the child is a `NameError`. This is what a context built by hand gets unless it sets one.
+  A child whose stdio is bound (IO-2: a parent's binding, or `spawn-opts`' `"stdio"`) gets
+  `make_spawn_context()`'s instead, as `spawn-isolated`'s does, since the bare builtins' `print`
+  never reads a binding.
 - With a spawn context (`intrinsics_context::spawn_context`), the callback gives the child its
   environment and a context of its own. The child's process keeps that context alive until the
   process is reaped. Ariadne's actions, residents and init scripts, pycvc's `Exec` and
@@ -2304,7 +2397,7 @@ which nothing else sees, until the context goes.
 (state-get "feed.items.1.text")   ;; => "yo"
 ```
 
-`state-put` and `state-ref` keep a value's type with its text: they are what `(<- "path" v)`
+`state-put` and `state-ref` keep a value's type with its text: they are what `(<- @path v)`
 and `(ref ...)` call, and [Places](#places-----and-ref) gives their rules.
 
 A node holds text, so `state-set` turns any other value into text. A string is stored as it is.
@@ -2329,6 +2422,14 @@ another thread that is reading it keeps it alive until it is done.
 does. It sets every non-empty string, number, `true`, `false` and `null` at its key, and returns
 nil. It checks the whole document before it sets anything, so a malformed document changes
 nothing. Its errors name the line, as in `state-from-json: line 3: expected ':'`.
+
+A typed value keeps its type through the document. `state-json` lists each value with a type
+name (one written by `state-put`, `(<- "path" v)` or a C++ typed write) in a last `".types"`
+entry, by type: `".types": {"int": {"n": ""}}`. `state-from-json` writes those values with their
+types, so `(state-ref "copy.n")` gives an int again. A document without the entry loads as
+text. Readers that don't know the entry (older libcvc versions, boost's `read_json`) skip it,
+since all its values are empty, and load every value as text. `cvc::state::save()` and
+`restore()`, and Ariadne's `save_state` and `restore_state`, write and read the same document.
 
 `state-set-tree` writes a value as the subtree at its path, so Ariadne's binds and `repeat:` can
 show it (docs/ARIADNE.md §10.4):
@@ -2449,13 +2550,14 @@ crossed a 1024-node boundary.
 
 #### Atomic single-node updates
 
-Three natives read and write one node in one step, under one hold of the node's mutex. No other
+Four natives read and write one node in one step, under one hold of the node's mutex. No other
 writer can land between the read and the write: not another process, not another thread, not
 the host.
 
 ```lisp
 (state-incr "stats.hits")              ;; => 1, then 2, ...: the new number
 (state-incr "stats.load" 0.5)          ;; a float delta makes a float
+(state-fetch-incr "stats.hits")        ;; => the number before: @stats.hits++ calls it
 (state-cas "jobs.j7.owner" nil "me")   ;; => #t when it was absent or "", and is now "me"
 (state-cas "jobs.j7.owner" "me" nil)   ;; => #t: released, so it can be claimed again
 (state-swap "config.mode" "fast")      ;; => the value it replaced (nil when absent or "")
@@ -2467,12 +2569,19 @@ the host.
   whose `native_type` names `read_only_error`) instead of writing the link node as `state-set`
   would. So a compare and its write always see the same node. A read-only node raises the same
   error.
-- **Absent nodes.** An absent node is made when the native writes: `state-swap` and `state-incr`
-  always, and `state-cas` only when its `expected` is `nil`.
+- **Absent nodes.** An absent node is made when the native writes: `state-swap`, `state-incr` and
+  `state-fetch-incr` always, and `state-cas` only when its `expected` is `nil`.
 - **`nil`.** A `nil` `expected` matches a node that is absent or `""`. A `nil` new value stores
   `""`. Other scalars are compared and stored as `state-set` stores them (`10` as `"10"`). A list
   or dict is a `TypeError`.
-- **`state-incr`.** It reads the node's text as a DSL number (the parser's rules: the whole text
+- **Types.** A typed node keeps its type when the new text is that type's stored form, so an
+  `int` counter stays an `int` after `state-incr`; otherwise it becomes text. A bool is compared
+  and stored in the form the node's type keeps it in, as `<-` writes it: `#t` is `1` on a bool
+  node, so `(state-swap "ui.dark" #t)` keeps a bool node a bool and `(state-cas "ui.dark" #f #t)`
+  matches its `0`. On a text node a bool is `"true"` or `"false"`, as `state-set` stores it.
+- **`state-incr` and `state-fetch-incr`.** `state-fetch-incr` is `state-incr` returning the number
+  the node held before (0 for an absent or empty node): `@path++` calls it, and `++@path`
+  `state-incr`. Each reads the node's text as a DSL number (the parser's rules: the whole text
   an integer, else a float). An absent or empty node is 0. Anything else is a `ValueError`, and
   the node is left as it was. An int plus an int (the default delta is 1) stays an int, and an
   overflow is an `ArithmeticError`. Otherwise the sum is a float, stored in its shortest
@@ -2525,8 +2634,36 @@ message bus delivers it to any subscribers on that path.
 ;; Send with an explicit content type
 (msg-send "myapp.events.data" "{\"key\": \"value\"}" "application/json")
 
+;; Send any value that is data: an int, a float, a symbol, a list, a dict, nested as deep as 64
+(msg-send "myapp.events.count" 42)
+(msg-send "myapp.events.batch" (list 1 2.5 (quote done) (dict "name" "a" "tags" (list "x" "y"))))
+
 ;; msg-send returns a dict: {status: "delivered", path: "myapp.events.updates"}
 ```
+
+**What `msg-send` can send.** Any value that is data: nil, a bool, an int, a float, a string,
+bytes, a symbol, and lists and dicts of them. A receiver gets the value with its type (below). How
+it goes on the state tree's message bus depends on the type:
+
+| Payload | On the state bus | Default content type |
+|---|---|---|
+| a string | the text (`state_message::string_value`) | `text/plain` |
+| bytes | the bytes (`state_message::bytes`) | `application/octet-stream` |
+| anything else | its CBOR in `bytes` ([`value_cbor.h`](../inc/cvc/state/state_exec/value_cbor.h), symbols as themselves: tag 39) | `application/cbor` |
+
+The bus's wire frame stays the protobuf `Message` of `proto/state_transport.proto`; only its
+`bytes_payload` holds CBOR. A content type given as the third argument replaces the default, but a
+value sent as CBOR must keep a type that says so: `application/cbor` or one ending in `+cbor`
+(`application/x-scores+cbor`), else `msg-send` raises a `ValueError` and sends nothing.
+
+A closure, a native function, a generator or a host object is not data: `msg-send` raises a
+`TypeError` that names it, with "(nested in a list)" or "(nested in a dict)" when it sits inside
+one, and sends nothing. A list or dict nested deeper than 64 levels, or one that holds itself, is a
+`ValueError`.
+
+**A receiver gets a copy.** A list or dict a receiver gets is the one its CBOR decodes to, not the
+sender's: changing either afterwards does not change the other, whichever execution group each runs
+in. A string, bytes and the other values cannot be changed in place, so they are not copied.
 
 **What `msg-send` returns.** `{status, path}`, where `status` is the state tree's side of the send
 (`sendMessage`, the cluster message bus): `"delivered"` when a cluster shard is attached and took
@@ -2645,6 +2782,17 @@ Key points:
 - Each `msg-send` from DSL generates a unique message ID automatically
 - The callback fires synchronously inside `admit()` — keep it fast
 - Unsubscribe when done to avoid dangling references
+- A message whose `content_type` is `application/cbor` (or ends in `+cbor`) holds a DSL value that
+  was neither a string nor bytes. Read it back with `decode_cbor`, symbols on:
+
+  ```cpp
+  #include <cvc/state/state_exec/value_cbor.h>
+  namespace se = cvc::state_exec;
+  const std::string wire(m.bytes.begin(), m.bytes.end());
+  se::value_t v = se::decode_cbor(wire, se::cbor_options{nullptr, /*symbols=*/true});
+  ```
+
+  The state bus hands messages to C++ subscribers like this one only; no DSL `msg-recv` reads it.
 
 ### Receiving Messages (DSL)
 
@@ -2658,6 +2806,12 @@ specified path.  If a message is already queued, it returns immediately.
 ;; msg is a dict — extract the payload
 (get-attr msg "payload")
 ```
+
+The message is the envelope `{status, path, content_type, payload}`. `payload` is the value sent,
+with its type: a string, bytes, an int, a float, a symbol, a list or a dict. A list or dict is a
+copy (see [Sending Messages](#sending-messages-dsl)). `content_type` is the one the send gave or
+defaulted to; for a value other than a string or bytes it says how the value crossed the state bus
+(`application/cbor`), not what the receiver has to decode: the payload is already the value.
 
 Resolution order when `msg-recv` is called:
 1. **Inbox** — if the process has buffered messages, pops the front one
@@ -2681,6 +2835,113 @@ blocking:
     (set msg (msg-recv "events.data"))
     (print "no messages yet"))
 ```
+
+### A Channel's End, Capacity and Full Policy
+
+A channel keeps no state of its own until a host declares a policy for it
+(`scheduler_base::declare_channel`, which an Ariadne document's `channels:` entry with `capacity:`
+or `full:` does) or a program closes it. Until then it keeps 1024 messages and drops one past
+that, as before. The rules are in
+[`channel_flow.h`](../inc/cvc/state/state_exec/channel_flow.h) and
+[ARIADNE_SPEC.md](ARIADNE_SPEC.md) §11.6; in short:
+
+```lisp
+;; A producer ends its channel; receivers drain it, then msg-recv gives nil.
+(msg-send "jobs" "last")
+(msg-close "jobs")                       ; #t: it was open
+(msg-recv "jobs")                        ; the envelope of "last"
+(msg-recv "jobs")                        ; nil: done and drained
+
+;; Any other code makes the drained receive raise, with the code and reason.
+(msg-close "feed" "gone" "the upstream left")
+(try (msg-recv "feed")
+  (catch (RuntimeError e) (get-attr e "code")))  ; "gone"
+
+;; What a channel holds and has done.
+(msg-stats "jobs")  ; {queued bytes capacity unit full declared closed code reason ...}
+```
+
+With a policy, a send that finds no room is dropped and counted (`drop`), refused with
+`{status "error" reason "full"}` (`refuse`), or waits (`wait`): the sender parks on the key
+`<channel>#send`, which `(ps)` shows as `send <channel>`, until a receive makes room or the
+channel closes. A process with `max_time` waits at most what is left of it, then it is killed
+`time_limit_exceeded`, as the cap kills one between steps: its await frame throws
+`wait_time_limit_exceeded` (an `evaluation_timeout`, so no `try` catches it). Both schedulers do this: `cvc exec` and the coordinator's `scheduler`, and
+`async_scheduler`. Neither a snapshot nor a migration carries channel state yet, so both refuse a
+process that has some (`move_refusal::channel_flow`, `scheduler::channel_move_refusal`).
+
+A policy's `copies` (`channel_flow_policy::copies`, an Ariadne `tee:`) are the scheduler keys that
+each get a copy of every message the channel takes: one `detail::copy_envelope` per copy, one hop
+(a copy is delivered without its target's own copies), made when the channel queues or hands over
+the message and when a parked sender is admitted. Declare the targets' own policies before the
+channel's: a full `wait` target in the same scheduler (or exec group) paces the channel, so
+`check_send` parks the sender until the channel and each such target have room, and a receive or a
+close on any of them re-runs admission, oldest parked sender first across the channel and the
+targets it paces (`channel_table::entry::pacing`, `parked::seq`). The table remembers which
+channels copy into a target (`note_copier`, `copiers_of`), wherever the target is homed, so a
+target's state that is released and made again, or a target whose key is homed here since (a
+document placed back in this group), still paces them, with no walk over the other keys. Every
+other full target drops its copy and counts it. A target homed in another exec group gets its copy
+as a routed send (`route_entry::copy`) and never paces while it is homed there. `declare_channel` refuses more than `kMaxChannelCopies`, a
+copy to the channel itself or a `#` key (`detail::copies_refusal`); a host checks a target against
+its own rules first, once, in the declaring scope (`copy_target_refusal`), and the scheduler never
+checks a copy against the sender's.
+
+### stdin, stdout and stderr (a Process's Binding)
+
+A process may carry a **stdio binding** (`process::stdio`, `execute_options::stdio`;
+[`stdio_binding.h`](../inc/cvc/state/state_exec/stdio_binding.h)). Null, the default, is today's
+path: `print` writes to stdout, `eprint` to stderr, `(read-line)` gives nil, and the names
+`stdin`, `stdout` and `stderr` are ordinary channels. A binding points each name at a scheduler
+key (a channel slot), at `null`, or leaves it on today's path (a host slot). Through a channel
+slot `print` sends its line, newline included, as one `text/plain` envelope; `eprint` to
+`stderr`'s; `read-line` receives on `stdin`'s and gives the payload; and the `msg-*` verbs
+resolve the name to the key before the chroot. `stdout` and `stderr` are send-only and `stdin`
+receive-only through a bound name. `spawn`, `spawn-isolated`, `fork` and `restore` copy the
+caller's binding;
+`(spawn-opts opts script)` and `(spawn-isolated-opts opts script)` override it per name; `(stdio)`
+gives it as a dict ([ARIADNE_SPEC.md](ARIADNE_SPEC.md) §11.6).
+
+```lisp
+(spawn-opts (dict "stdio" (dict "stdout" "out")) "(print 1 2)")
+(get-attr (msg-recv "out") "payload")   ; "1 2\n"
+```
+
+A host gives its programs stdio with a `stdio_pump`
+([`stdio_pump.h`](../inc/cvc/state/state_exec/stdio_pump.h)) over three keys it owns: it sets
+`pump.binding()` on the processes it starts, and between slices, on the scheduler's thread, feeds
+what it has read (`feed`, which never posts into a full stdin, so nothing is dropped), ends
+stdin at its input's end (`end_stdin`), and drains stdout and stderr up to its writer's room
+(`drain`), each pop admitting a parked `print`. The keys get design 6.4's policies at a program's
+first use of each name, not before: stdin and stdout `wait`, stderr `drop`, 64 KiB each. A slow
+consumer leaves stdout full and `print` waits; a consumer that leaves (`close_out(stdout, "gone")`)
+makes the next `print` raise. `stdin_used()` says when a program has asked for input, so an edge
+reads none it wasn't asked for.
+
+The OS half is a `stdio_edge` ([`stdio_edge.h`](../inc/cvc/state/state_exec/stdio_edge.h)): a
+reader thread on fd 0, started only once a program uses stdin and reading at most 64 KiB ahead,
+and one writer thread for fds 1 and 2, each with a 64 KiB queue. stdin arrives as lines, each
+with its `\n` and cut at 64 KiB, or with `stdin_bytes` as bytes chunks of at most 64 KiB. Toward
+a terminal the writer escapes C0 and C1 controls (S3) unless `raw`, carrying a CR and a cut UTF-8
+sequence between messages; toward a pipe or a file bytes pass unchanged, LF staying LF on
+Windows. A write that fails (EPIPE) marks the output gone, and SIGPIPE is held in the writer's
+own mask (on macOS and NetBSD, whose pipe write's SIGPIPE can go to another thread, stdout and
+stderr get `F_SETNOSIGPIPE` instead). `run_with_stdio(sched, pump, edge)` runs a sync scheduler with both halves until
+nothing is left to run, then writes out what stdout and stderr hold, however long the consumer
+takes: the edge's threads wake it with a posted query, so a full buffer costs no idle wait.
+
+```cpp
+cvc::state_exec::stdio_edge edge(options);           // fds 0, 1 and 2
+cvc::state_exec::stdio_pump pump(sched, {"stdin", "stdout", "stderr"});
+opts.stdio = pump.binding();
+const int pid = sched.execute(script, opts);
+cvc::state_exec::run_with_stdio(sched, pump, edge);  // then edge.write / edge.shutdown
+```
+
+Order is kept within one name, not across them: with `2>&1`, an `eprint` can come out before
+the `print` made just before it.
+
+A process with a binding can't be snapshotted or migrated yet (`move_refusal::channel_flow`).
 
 ### Sleeping
 
@@ -2718,7 +2979,7 @@ A complete receiver that waits for messages and accumulates results:
       (set payload (get-attr m "payload"))
       (if (= payload "stop")
           (set done true)
-          (set results (append results (list payload))))))
+          (set results (append results payload)))))
   results)
 ```
 
@@ -2761,6 +3022,31 @@ cvc::pump_exec_frame(sched, {&sim_lane});
 - `stop()` (also called by the destructor) runs every queued job, then joins.
 - On Emscripten without `-pthread`, lanes run their jobs on the pump thread
   inside `pump_exec_frame` (`lane_mode::deferred`).
+
+### State-path arguments (`mark_path_args`)
+
+A native whose argument is a state path declares it, so `@a.b` or `(ref seg ...)` written there
+passes the path `"a.b"` instead of reading the node, and the node need not exist
+([STATE_EXEC_GRAMMAR.md](STATE_EXEC_GRAMMAR.md#state-references)). Bit `i` of the mask marks
+argument `i`; `se::kLastPathArg` marks the last argument, whatever the count (a `-start` target):
+
+```cpp
+se::builtins::register_fn(env, "sim.load", [&](std::span<const se::value_t> args) -> se::value_t {
+  const std::string &path = std::get<std::string>(args[0].v);  // "scenes.a" for (sim.load @scenes.a)
+  return se::value_t(load_scene(path));
+});
+se::builtins::mark_path_args(env, "sim.load", 1);  // argument 0 is a state path
+// Or when registering: se::with_path_args(fn, 1).
+```
+
+- Only what is written directly in the argument changes. A program that wants the node's value
+  there passes any other expression: a variable, `(state-ref "a.b")`, `(or @a.b "x")`.
+- `register_job_op` marks an op's inputs and its `-start` target itself.
+- A wrapper that replaces a bound native keeps its marks:
+  `se::with_path_args(wrapper, se::path_args_of(original))`. `exec_group::install`, Ariadne's
+  read watch and the server document's client-writer gate do.
+- A lint that reads a path from a program's text uses `se::literal_state_path(arg)`: it reads
+  `"a.b"`, `@a.b` and `(ref "a" 3)`, and gives nothing for a computed path.
 
 ### Async Functions (`register_async_fn`)
 
@@ -2935,9 +3221,9 @@ work (`docs/STATE_EXEC_EXCEPTIONS.md` 3.8):
 
 A short budget limits what a call can do: at the default rate, 5000 steps are
 0.625 ms of CPU. Ariadne's actions run with `ariadne.limits.action_max_steps`
-(5000) and `ariadne.limits.action_max_time` (0.1 s), app-wide settings a
-document can't change, so a host whose documents call heavy async verbs
-raises them (`docs/ARIADNE.md` 2.2).
+(5000) and `ariadne.limits.action_max_time` (0.1 s), settings at the app's root
+(a mounted document gets what its outer document gives it), so a host whose
+documents call heavy async verbs raises them (`docs/ARIADNE.md` 2.2).
 
 #### Ariadne verbs
 
@@ -2996,7 +3282,9 @@ empty key, or one with `#`, is a `ValueError`. A key with a leading `/` is app-g
 exactly where a `/` channel is: when the program's channel policy enforces, only a key equal to
 or under a declared global, else `PermissionError`. `KEY` may be a list: every key at once, or
 none (keys under one another collapse to the outer one). Two keys conflict on segment boundaries:
-`a.b` overlaps `a` and `a.b.c`, not `a.bc`.
+`a.b` overlaps `a` and `a.b.c`, not `a.bc`. A `KEY` written `@a.b` or `(ref seg ...)`, alone or
+as an element of a `(list ...)` `KEY`, is the path it names, not the node's value:
+`(with-lock @inventory ...)` is `(with-lock "inventory" ...)`, and the node need not exist.
 
 **Waiting.** Requests are granted in arrival order among those that conflict; non-conflicting
 ones pass freely. A section nested in one the program already holds is granted at once when the
@@ -3145,6 +3433,38 @@ scheduler, a deadline armed outside it (its caller's) propagates out of `run()` 
 Outside a scheduler, every evaluator's timeout arms the same deadline. A loop inside a step
 throws `evaluation_timeout` (in pycvc, `pycvc.evaluation_timeout`), as the evaluator's own
 check between steps does. An Ariadne predicate reports either one as the eval budget's time cap.
+
+### A child's caps
+
+A child has each of its parent's caps as its own, whichever of `spawn`, `spawn-isolated` and
+`fork` made it: `max_steps`, `max_time`, `max_step_time`, `max_memory`, `max_messages` and
+`max_message_bytes`, and the rate its async calls are charged at (`async_steps_per_cpu_ms`,
+docs/STATE_EXEC_EXCEPTIONS.md 3.8), which a lower rate would stretch `max_steps` by. So a program
+can't leave its caps by spawning. Under `cvc exec --max-steps 5000`, a child that loops is killed
+at its own 5000th step, with `max_steps_exceeded`.
+
+- **Its own counts.** Each cap bounds what the child uses, counted from nothing: its steps, its
+  running time, its memory, its messages. It is not what is left of the parent's.
+- **Never more than the parent's.** Neither spawn takes a cap as an argument (their name and
+  priority are all a program gives), and a host's spawn context gives only an environment and a
+  context. A parent with no cap gives none.
+- **Across groups.** A `spawn-isolated` child that a spawn set places in another group carries
+  its caps there in its options (docs/STATE_EXEC_THREADED.md 4.15), and that group holds it to
+  them.
+- **Whose caps.** The caps of the process that is stepping when it spawns. A host's own spawn,
+  with no process stepping, takes those of its context's process, which a host's placeholder
+  process doesn't have.
+- **From the tree.** `max_alloc_bytes` and `limits.heap_check_steps` are the tree's settings when
+  the child is submitted, as for any process (a forked child copies its parent's).
+- **The sync scheduler** ignores `max_step_time`, so its processes have none to pass on.
+
+The caps bound each process, not a family. A child's caps are as large as its parent's, so a
+program can use its caps once more for every child it spawns, and each child can spawn again. Only
+the frame account a plain spawn shares (section 4) bounds them together, a frame at a time, on the
+async scheduler; a `spawn-isolated` child has none. Nothing yet bounds the total that a process and
+its descendants use, or how many children a process makes. The cluster's resource policy clamps
+a process's caps when the coordinator takes it (below); a child that inherits them is within
+the policy's per-process bounds, but `max_processes` counts only what the coordinator submitted.
 
 ### Memory: state-tree writes and the measured heap
 
@@ -3683,11 +4003,15 @@ short-circuits this by directly injecting an `election-victory` message.
 
 ## 9. Process Migration
 
-A process can be migrated from one node to another: pause → serialize → send → start on the
+A program moves a process itself, within its app, with `snapshot` and `restore` (below): the
+process goes on from where it was, and ends as it would have.
+
+A host can migrate a process from one node to another: pause → serialize → send → start on the
 target → kill on the source. Today only the process's metadata travels. The target starts a new
 process that runs `nil` under that metadata, so the program does not go on there from where it
 was (see "What Migrates" below). Carrying the program itself is Stage M of
-[`docs/STATE_EXEC_THREADED.md`](STATE_EXEC_THREADED.md) 4.20.
+[`docs/STATE_EXEC_THREADED.md`](STATE_EXEC_THREADED.md) 4.20. No verb asks for such a
+migration: a program moves processes only within its app.
 
 ### Initiating Migration (C++)
 
@@ -3715,22 +4039,108 @@ on the scheduler's thread. The target ingests it in a posted entry of its own.
   `migrations_kill_failed`: the host decides what becomes of it, with `admin_kill`, or a resume
   to keep it here.
 
-### Self-Migration (from DSL)
+### A program moves a process: snapshot and restore
 
-A process can request its own migration by writing a request to the
-state tree that an external coordinator monitors:
+`(snapshot pid [end])` gives process `pid`'s snapshot as bytes. With a true `end`, the process is
+killed in the same between-steps action, once the snapshot is taken, so nothing it does after the
+snapshot is lost. Its exit error is `"moved"` (`kMovedExitError`, `process_snapshot.h`), and
+Ariadne, which warns of a document's child that ended killed, leaves such a one out. `(restore snap [name])` starts a new process from the bytes, as the caller's
+child, and gives its pid. Together they move a process: it goes on from where it was, and it ends
+as it would have, with the same result after the same number of steps.
 
 ```lisp
-;; A process writing a migration request for itself
-(begin
-  (set my-pid (self-pid))
-  (state-set
-    (str-concat "__migrate_request." (str my-pid))
-    "target-node-B")
-  ;; The coordinator or a management process can poll for
-  ;; __migrate_request.* entries and call coord.migrate()
-  my-pid)
+;; A child that sums 1..300, then sends the sum and the steps it took.
+(set busy "(begin (set n 0) (set i 0)
+             (while (< i 300) (begin (set i (+ i 1)) (set n (+ n i))))
+             (msg-send \"sums\" (str n))
+             (msg-send \"steps\" (str (get-attr (inspect (self-pid)) \"steps\"))))")
+(spawn busy)                          ; left alone
+(set alone (list (get-attr (msg-recv "sums") "payload") (get-attr (msg-recv "steps") "payload")))
+(set c (spawn busy))
+(sleep 0)                             ; c runs a few steps
+(set moved (restore (snapshot c #t))) ; c ends there; a new child goes on from where it was
+(set after (list (get-attr (msg-recv "sums") "payload") (get-attr (msg-recv "steps") "payload")))
+(list alone after (get-attr (inspect c) "exit_error"))
+;; → (("45150" "8138") ("45150" "8138") "moved") under cvc exec
 ```
+
+The caller waits at `snapshot` for the scheduler to take it between steps: a process is never
+taken mid-step, and a process can't snapshot itself (`RuntimeError`, `reason` `"current"`). A
+host's call, made between steps, takes it at once. A snapshot keeps what
+`state_value_codec.h` says (below): the stack, the variables, user classes, range loops, the
+park (a restored receiver waits on its channel again and gets the next message sent there),
+watches, signal handlers, pending signals and what the process has used.
+
+**Refusals.** A process that can't be taken now is a `RuntimeError` whose `reason` names why and
+whose `pid` names the process, and the process goes on, `end` or not. The reasons are those of
+`async_scheduler::can_snapshot` (on the sync scheduler, `scheduler::snapshot_refusal`):
+`"async call"` (one in flight, which can't resume after a restore), `"holder"` and
+`"lock wait"`, `"data work"`, `"shared"` (the isolation walk found a value it holds that another
+process reaches, as a fork's child shares its parent's frames), `"channel flow"` (a channel with
+IO-1 state, a `tee:`'s target included, or a bound stdin, stdout or stderr); then `"unwritable"` (the codec refused a value: a generator other than a range, a
+host object), and `"too big"` (more bytes than the caller may allocate at once,
+`limits.max_alloc_bytes`).
+
+**Whose processes.** A pid of another owner, or not in the caller's execution group, is nil, as
+`kill` finds it. A process of another user, or one outside the caller's chroot, is a
+`PermissionError` (`reason` `"uid"` or `"scope"`): its snapshot holds its values, and the bytes
+are readable.
+
+**The checksum and the seal.** A snapshot's bytes are `cvcsnap1`, its checksum, its seal, then
+its state (`encode_state_entries`, `process_snapshot.h`). `restore` checks the checksum, then the
+seal, before it decodes anything, and either refusal restores nothing:
+
+- The checksum is `snapshot_digest` (`snapshot_digest.h`) over the state, made on the source when
+  the snapshot is taken: `sha256:` and 64 hex digits, the digest the shell's moves check. A
+  restore makes it again over the state it got; bytes that changed after the snapshot was taken
+  (in a store, on a wire) are a `ValueError` with `reason` `"checksum"`, whose message is
+  `check_snapshot_digest`'s `checksum mismatch: sent sha256:..., got sha256:...`.
+- The seal is an HMAC-SHA256 over the prefix, the checksum and the state, under a key of the app's
+  own (`cvc::app`, made at its first seal). A checksum shows the bytes are the ones taken, not
+  that this app took them: a program holds the bytes and can make a checksum for any it writes,
+  and the evaluator trusts a decoded frame (its indexes and slots), so a forged frame could read
+  out of bounds. Bytes the app did not seal, bytes edited with their checksum made again, and
+  another app's are a `ValueError` with `reason` `"seal"`. A host whose snapshots must restore in
+  another app (another run, another process) gives both the same key, with `set_snapshot_key`.
+
+**A move that survives a refused restore.** `(snapshot pid #t)` ends the process when the
+snapshot is taken, so a refused restore leaves nothing running. A move whose bytes travel (a
+store, a wire) keeps the source until the restore took:
+
+```lisp
+(pause c)                                       ; c holds still
+(set m (try (restore (snapshot c)) (catch (ValueError e) nil)))
+(if m (kill c) (resume c))                      ; refused: c goes on where it was
+```
+
+**What a restore gives.** A restored process takes nothing from its snapshot that its restorer
+lacks. A sealed snapshot may have been taken from a more privileged process, so the restore
+gives it the restorer's identity, `restore_env::admit` in `state_value_codec.h`:
+
+- the restorer's uid, owner and owner root, with the restorer as its parent, and a priority and
+  floor clamped as a spawned child's are;
+- the restorer's natives, from its spawn context as a spawned child's (without one the bare
+  builtins, or `make_spawn_context()`'s when the restorer's stdio is bound, as `spawn` gives): a
+  native the snapshot's process had that the restorer's children lack is unbound;
+- the restorer's stdio binding, as `spawn` copies it (a bound process can't be snapshotted, so a
+  snapshot has none);
+- each limit the lower of the snapshot's and the restorer's (`max_steps`, `max_time`,
+  `max_step_time`, `max_memory`, `max_messages`, `max_message_bytes`, `max_alloc_bytes`,
+  `heap_check_steps`), and an async rate no lower than the restorer's;
+- the restorer's chroot, which must be the one the snapshot's process ran at, and a channel wait
+  only on a key the restorer could wait on (its own, a grant's, a declared global, a '#' key a
+  sandbox owns): otherwise a `PermissionError` (`reason` `"scope"` or `"channel"`), and nothing
+  starts.
+
+Its pid is new, and pids inside its values are not rewritten.
+
+**In Ariadne.** Both verbs are sandbox-safe. A sandboxed program's `snapshot` reaches only its
+own scope's processes in its own group (another's pid is a `PermissionError`), and its `restore`
+counts against its 64 live processes, as `spawn` and `fork` do. `has?` answers true for both.
+
+A process moves within its app. Moving it to another execution group of its spawn set stays the
+host's (`cvc::exec_pool::move`, [Moving a process between groups](#moving-a-process-between-groups)),
+and to another node, the coordinator's metadata-only `migrate` above: no verb asks for either.
 
 ### What Migrates
 
@@ -4048,7 +4458,8 @@ process with it as the exit error; the sync scheduler's `run()` throws it:
 
 These functions do their work as a data job (`data_job.h`; "Deep data on the executor" in
 `docs/STATE_EXEC_GRAMMAR.md`): `string.split`, `string.join`, `string.replace`,
-`string.encode`, `bytes.slice`, `bytes.concat`, `bytes.decode`, every `collections.*`
+`string.encode`, `bytes.slice`, `bytes.concat`, `bytes.decode`, `bytes.from-list`,
+`bytes.to-list`, every `collections.*`
 function, and the intrinsics `state-json` and `state-from-json`.
 
 `state-json` and `state-from-json` run `cvc::state`'s own writer and reader
@@ -4081,9 +4492,10 @@ read. The document is held to the allocation limit as it grows.
   equality walk. `collections.dict-merge` keeps a key index, so it is linear. Every job polls the
   evaluation deadline (`max_time`) about every 64 nodes, and throws `evaluation_timeout` once it
   has passed.
-- **While a call runs.** Signals and watch events wait until the call is done, and `fork`
-  returns -1. A snapshot taken during it restores to the call's start: the call runs again, and
-  calls its function again from the first element.
+- **While a call runs.** Signals and watch events wait until the call is done. `fork` returns -1
+  in a DSL function the job called, and raises `RuntimeError` (`reason` `"data-job"`) from the
+  job's own step or a native function it called. A snapshot taken during it restores to the
+  call's start: the call runs again, and calls its function again from the first element.
 - **Measured** (`state_exec_bench_test` `StdlibJobThroughput`, 1024-node steps, MSVC Release):
   - about 5-20 ns a node for split, join, replace and sort;
   - about 200-370 ns a node for a 256-byte copy such as `string.encode`, including first-touch
@@ -4126,10 +4538,23 @@ Indices and lengths count code points, not bytes (`UNICODE_SUPPORT_ROADMAP.md` S
 (string.char-at "café" 3)            ;; => "é"
 (string.length "café")               ;; => 4
 (string.byte-length "café")          ;; => 5
-(string.encode "café")               ;; => b"caf\xc3\xa9"   utf-8 only
+(string.encode "café")               ;; => b"caf\xc3\xa9"   utf-8 by default
+(string.encode "café" "cp1252")      ;; => b"caf\xe9"
+(string.encode "€5" "latin-1")       ;; error: U+20AC has no byte in this code page
+(string.encode "€5" "latin-1" (dict "errors" "replace"))  ;; => b"?5"
 ```
 
-### Module: `bytes` (5 functions)
+**Encodings** for `string.encode` and `bytes.decode`: `utf-8` (`utf8`, the default), and the
+single-byte code pages `latin-1` (`latin1`, `iso-8859-1`), `cp1250` (`windows-1250`), `cp1251`
+(`windows-1251`) and `cp1252` (`windows-1252`), the case ignored; any other is a `ValueError`. In a
+code page each byte is one code point: `bytes.decode` never fails, and a byte the page leaves
+undefined (cp1252's 0x81, 0x8D, 0x8F, 0x90 and 0x9D, for one) decodes to the C1 control of the
+same value (U+0081 …), as browsers do, so any bytes decode and encode back. `string.encode`
+writes a byte a code point; a code point the page has none for is a `ValueError`, or with the
+options `{"errors" "replace"}` a `?`. In `latin-1` each byte is the code point of the same value,
+so it is also the way between bytes and text that holds any byte.
+
+### Module: `bytes` (7 functions)
 
 Byte semantics throughout; `string.encode` and `bytes.decode` are the only crossings between
 text and bytes.
@@ -4140,6 +4565,9 @@ text and bytes.
 (bytes.slice b"abcd" 1 2)            ;; => b"bc"   (start, length)
 (bytes.concat b"ab" b"cd")           ;; => b"abcd"
 (bytes.decode b"caf\xc3\xa9")        ;; => "café"  invalid UTF-8 is an error
+(bytes.decode b"caf\xe9" "cp1252")   ;; => "café"
+(bytes.from-list (list 36 75 101))  ;; => b"$Ke"   ints 0-255; another value is an error
+(bytes.to-list b"\x01\xff")          ;; => (1 255)
 ```
 
 ### Module: `math` (20 functions)
@@ -4362,6 +4790,21 @@ creates a deadlock:
 
 Always pair with a producer (another spawned process or the host)
 or check `msg-pending` first.
+
+A host's `run()` waits on purpose: a C++ host or pycvc may `post_message` or
+`post_control` from another thread, so an unbounded synchronous `run()` keeps
+waiting for that or for `stop()`, asleep
+([How the Schedulers Pick, Wait and Forget](#how-the-schedulers-pick-wait-and-forget)).
+`cvc exec` has no other thread, so nothing outside can ever send. It runs with a
+step bound it never reaches, which ends the run once only processes waiting with
+no time limit are left. It then says on stderr which process waits for what
+(`cvc exec: process 1 waits for msg nobody, and nothing can wake it`), and exits
+with status 1 if the script's own process is one of them. A forked child that
+fails is said too, as `cvc exec: process 2 failed: RuntimeError: ...`. A child
+killed by a limit is said the same way, but a kill the program asked for with
+`(kill pid)` is not, nor the end of a process `(snapshot pid #t)` moved (its
+exit error is `moved`). Neither changes the exit status. Before this, a child
+that failed before it sent left its parent waiting for good, with nothing said.
 
 ### 12.8 `sleep` Granularity Depends on the Scheduler Tick
 

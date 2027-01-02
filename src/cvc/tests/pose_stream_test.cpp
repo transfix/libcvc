@@ -13,6 +13,7 @@
 #include <cvc/ariadne/world_rules.h>
 #include <cvc/core/app.h>
 #include <cvc/physics/g1_walker.h>
+#include <cvc/state/pose_snapshot.h>
 #include <cvc/state/state.h>
 #include <cvc/state/state_transport.h>
 #include <gtest/gtest.h>
@@ -391,6 +392,45 @@ TEST(PoseStream, TheRelaySendsEachViewerItsStreamAtItsRate) {
 
 // A client applies its snapshots through apply_pose_snapshot: its own avatar's sample and its
 // peers' reach the holon; a participant it has not registered yet is skipped.
+// A rate change (server.sim-hz, ARIADNE_WORLDS.md section 18.9) restarts every viewer's stream:
+// each one's next snapshot is a keyframe, at the new cadence.
+TEST(PoseStream, TheRelayRestartsEveryViewersStream) {
+  using cvc::ariadne::holon;
+  using cvc::ariadne::holon_role;
+  holon server(holon_role::server);
+  server.add_participant("a", false, walking(0, 0, 0, 0));
+  server.add_participant("b", false, walking(2, 0, 0, 0));
+  server.set_intent("a", cvc::ariadne::avatar_intent{vec3{1.0, 0.0, 0.0}}); // so each step sends
+  server.set_intent("b", cvc::ariadne::avatar_intent{vec3{0.0, 1.0, 0.0}});
+  capture_transport tp;
+  tp.connected = {"a", "b"};
+  cvc::ariadne::conference::room_pose_relay relay;
+  relay.add_transport(&tp);
+  relay.set_rtt("a", 20.0);
+  relay.set_rtt("b", 20.0);
+  const double dt = server.clock().fixed_dt();
+  std::uint64_t step = 0;
+  for (int i = 0; i < 10; ++i, ++step) {
+    server.advance(2 * dt);
+    tp.sent.clear();
+    relay.step(server, step, nullptr);
+  }
+  ASSERT_FALSE(tp.sent.empty());
+  for (const auto &[viewer, snap] : tp.sent)
+    EXPECT_NE(snap.base_seq, 0u) << viewer << ": past its first keyframe";
+  cvc::ariadne::conference::room_pose_relay::config c;
+  c.heartbeat_ticks = 60;
+  relay.restart(c);
+  server.advance(2 * dt);
+  tp.sent.clear();
+  relay.step(server, step++, nullptr);
+  ASSERT_EQ(tp.sent.size(), 2u);
+  for (const auto &[viewer, snap] : tp.sent) {
+    EXPECT_EQ(snap.base_seq, 0u) << viewer << ": a keyframe";
+    EXPECT_EQ(snap.entries.size(), 2u) << viewer << ": everyone, named";
+  }
+}
+
 TEST(PoseStream, AClientAppliesItsSnapshotsToItsHolon) {
   using cvc::ariadne::holon;
   using cvc::ariadne::holon_role;
@@ -679,6 +719,188 @@ TEST(RoomEntities, TheRelaySendsThemAndAClientPlaysThemOut) {
   EXPECT_EQ(playout.entities().size(), 1u);
 }
 
+// A watcher (room_pose_relay::set_watchers: a host drawing the room's entities without being in
+// the room) is sent every entity, each as near -- no area of interest, no distance tiers -- and no
+// participant, its stream starting with a keyframe. A participant beside it still gets only the
+// entities in its own interest.
+TEST(RoomEntities, AWatcherIsSentEveryEntityAndNoParticipant) {
+  using cvc::ariadne::holon;
+  using cvc::ariadne::holon_role;
+  holon server(holon_role::server);
+  server.add_participant("p", false, walking(0, 0, 0, 0));
+  capture_transport tp;
+  tp.connected = {"p", "w"};
+  rc::room_pose_relay::config cfg;
+  cfg.entity_enter_m = 50.0; // the participant's area of interest
+  cfg.entity_near_m = 30.0;  // ... and its distance tiers
+  cfg.entity_far_m = 40.0;
+  cfg.keyframe_ticks = 1000000; // the first keyframe only, to count the rate alone
+  rc::room_pose_relay relay(cfg);
+  relay.add_transport(&tp);
+  relay.set_watchers({"w"});
+  relay.set_rtt("p", 20.0); // a snapshot every step
+  relay.set_rtt("w", 20.0);
+  std::map<std::string, pose_stream_decoder> dec;
+  std::map<std::string, std::map<std::string, int>> got; // viewer -> pid -> entries
+  std::vector<cvc::pose_snapshot> to_w;
+  const double dt = server.clock().fixed_dt();
+  double x = 0.0;
+  for (int i = 0; i < 40; ++i) {
+    server.advance(2 * dt); // a room step: two ticks
+    x += 0.1;
+    const std::vector<pose_subject> ents = {subject("~e1", walking(10.0 + x, 0, 3.0, 0)),
+                                            subject("~e2", walking(200.0 + x, 0, 3.0, 0)),
+                                            subject("~e3", walking(1000.0 + x, 0, 3.0, 0))};
+    tp.sent.clear();
+    relay.step(server, static_cast<std::uint64_t>(i), nullptr, &ents);
+    for (const auto &[viewer, snap] : tp.sent) {
+      if (viewer == "w")
+        to_w.push_back(snap);
+      std::vector<cvc::ariadne::pose_sample> out;
+      ASSERT_TRUE(dec[viewer].decode(snap, out)) << viewer;
+      for (const auto &smp : out)
+        if (!smp.gone)
+          ++got[viewer][smp.pid];
+    }
+  }
+  ASSERT_FALSE(to_w.empty());
+  EXPECT_EQ(to_w.front().base_seq, 0u) << "its stream starts with a keyframe";
+  std::set<std::string> named;
+  for (const cvc::pose_entry &e : to_w.front().entries)
+    named.insert(e.pid);
+  EXPECT_EQ(named, (std::set<std::string>{"~e1", "~e2", "~e3"})) << "every entity, named";
+  // 80 ticks: every entity every 4, wherever it is.
+  for (const char *e : {"~e1", "~e2", "~e3"}) {
+    EXPECT_GE(got["w"][e], 18) << e;
+    EXPECT_LE(got["w"][e], 22) << e;
+  }
+  EXPECT_EQ(got["w"].count("p"), 0u) << "no participant";
+  EXPECT_EQ(got["w"].size(), 3u);
+  // The participant: itself and the entity in its interest.
+  EXPECT_GT(got["p"]["p"], 0);
+  EXPECT_GT(got["p"]["~e1"], 0);
+  EXPECT_EQ(got["p"].count("~e2"), 0u);
+  EXPECT_EQ(got["p"].count("~e3"), 0u);
+}
+
+// A watcher is sent its stream with no participant in the room at all.
+TEST(RoomEntities, AWatcherAloneIsSent) {
+  using cvc::ariadne::holon;
+  using cvc::ariadne::holon_role;
+  holon server(holon_role::server);
+  capture_transport tp;
+  tp.connected = {"w"};
+  rc::room_pose_relay relay;
+  relay.add_transport(&tp);
+  relay.set_watchers({"w"});
+  relay.set_rtt("w", 20.0);
+  pose_stream_decoder dec;
+  std::map<std::string, int> got;
+  const double dt = server.clock().fixed_dt();
+  for (int i = 0; i < 10; ++i) {
+    server.advance(2 * dt);
+    const std::vector<pose_subject> ents = {subject("~e1", walking(0.1 * i, 0, 3.0, 0))};
+    tp.sent.clear();
+    relay.step(server, static_cast<std::uint64_t>(i), nullptr, &ents);
+    for (const auto &[viewer, snap] : tp.sent) {
+      EXPECT_EQ(viewer, "w");
+      std::vector<cvc::ariadne::pose_sample> out;
+      ASSERT_TRUE(dec.decode(snap, out));
+      for (const auto &smp : out)
+        ++got[smp.pid];
+    }
+  }
+  EXPECT_GE(got["~e1"], 4);
+  EXPECT_EQ(relay.interval_steps("w"), 1u);
+}
+
+// A watcher no longer listed is forgotten at the next step, and so is one whose connection
+// closed (forget): listed again, its stream starts afresh with a keyframe naming every entity.
+TEST(RoomEntities, AWatcherNoLongerListedIsForgotten) {
+  using cvc::ariadne::holon;
+  using cvc::ariadne::holon_role;
+  holon server(holon_role::server);
+  capture_transport tp;
+  tp.connected = {"w"};
+  rc::room_pose_relay relay;
+  relay.add_transport(&tp);
+  relay.set_rtt("w", 20.0);
+  const double dt = server.clock().fixed_dt();
+  std::uint64_t step = 0;
+  double x = 0.0;
+  const auto run = [&](int steps) {
+    tp.sent.clear();
+    for (int i = 0; i < steps; ++i, ++step) {
+      server.advance(2 * dt);
+      x += 0.1;
+      const std::vector<pose_subject> ents = {subject("~e1", walking(x, 0, 3.0, 0)),
+                                              subject("~e2", walking(-x, 5, -3.0, 0))};
+      relay.step(server, step, nullptr, &ents);
+    }
+  };
+  const auto starts_afresh = [&]() {
+    ASSERT_FALSE(tp.sent.empty());
+    const cvc::pose_snapshot &first = tp.sent.front().second;
+    EXPECT_EQ(first.base_seq, 0u);
+    std::set<std::string> named;
+    for (const cvc::pose_entry &e : first.entries)
+      named.insert(e.pid);
+    EXPECT_EQ(named, (std::set<std::string>{"~e1", "~e2"}));
+  };
+  relay.set_watchers({"w"});
+  run(10);
+  starts_afresh();
+  EXPECT_NE(tp.sent.back().second.base_seq, 0u) << "then differences";
+  // Off the list: nothing more, and its viewer goes.
+  relay.set_watchers({});
+  run(5);
+  EXPECT_TRUE(tp.sent.empty());
+  EXPECT_EQ(relay.interval_steps("w"), 0u);
+  relay.set_watchers({"w"});
+  run(5);
+  starts_afresh();
+  // Its connection closed: forgotten at once, and no longer a watcher until listed again.
+  relay.forget("w");
+  EXPECT_EQ(relay.interval_steps("w"), 0u);
+  run(5);
+  EXPECT_TRUE(tp.sent.empty());
+  relay.set_watchers({"w"});
+  run(5);
+  starts_afresh();
+}
+
+// A participant that is also listed as a watcher is sent as a participant, in one stream.
+TEST(RoomEntities, AParticipantThatWatchesGetsOneStream) {
+  using cvc::ariadne::holon;
+  using cvc::ariadne::holon_role;
+  holon server(holon_role::server);
+  server.add_participant("p", false, walking(0, 0, 0, 0));
+  capture_transport tp;
+  tp.connected = {"p"};
+  rc::room_pose_relay relay;
+  relay.add_transport(&tp);
+  relay.set_watchers({"p"});
+  relay.set_rtt("p", 20.0);
+  pose_stream_decoder dec;
+  std::map<std::string, int> got;
+  const double dt = server.clock().fixed_dt();
+  for (int i = 0; i < 20; ++i) {
+    server.advance(2 * dt);
+    const std::vector<pose_subject> ents = {subject("~e1", walking(0.1 * i, 0, 3.0, 0))};
+    tp.sent.clear();
+    relay.step(server, static_cast<std::uint64_t>(i), nullptr, &ents);
+    EXPECT_LE(tp.sent.size(), 1u) << "one snapshot a step";
+    for (const auto &[viewer, snap] : tp.sent) {
+      std::vector<cvc::ariadne::pose_sample> out;
+      ASSERT_TRUE(dec.decode(snap, out)) << "one stream, in step";
+      for (const auto &smp : out)
+        ++got[smp.pid];
+    }
+  }
+  EXPECT_GT(got["p"], 0) << "itself: a participant's stream";
+  EXPECT_GT(got["~e1"], 0);
+}
+
 // ---------------------------------------------------------------------------------------------
 // humanoid@1's joint block (humanoid_pose.h) in the stream: an optional block in a participant's
 // entries (pose_entry::joints, the wire's PoseEntry.joints), absolute, at most every
@@ -938,4 +1160,47 @@ TEST(PoseStream, TheRelaySendsAG1sJointsToItsViewers) {
   EXPECT_GE(blocks, 2 * 58);
   EXPECT_LE(blocks, 2 * 62);
   EXPECT_GT(with_n, 0);
+}
+
+// A snapshot as one transport Frame's bytes (pose_snapshot.h encode_pose_snapshot_frame): what a
+// relay's WebSocket message carries and `cvc mujoco walk --record` writes, for readers that are
+// not libcvc transports (CVC-DBG/unreal_simulator's CvcPose decodes these bytes itself).
+TEST(PoseStream, ASnapshotIsOneTransportFrame) {
+  pose_stream_encoder enc;
+  enc.set_joints_interval(4);
+  cvc::pose_snapshot s = enc.encode(10,
+                                    {g1_subject(walking(1.25, -0.5, 0.3, -0.1, 0.7), 0.3),
+                                     subject("b", walking(-2000.0, 3.0, 0.0, 0.0, -2.0))},
+                                    120);
+  s.gone = {7, 300, 70000};
+  const std::string bytes = cvc::encode_pose_snapshot_frame(s);
+  if (bytes.empty())
+    GTEST_SKIP() << "a build without the transports' protobuf";
+  cvc::pose_snapshot back;
+  ASSERT_TRUE(cvc::decode_pose_snapshot_frame(bytes.data(), bytes.size(), back));
+  EXPECT_EQ(back.server_tick, s.server_tick);
+  EXPECT_EQ(back.seq, s.seq);
+  EXPECT_EQ(back.base_seq, s.base_seq);
+  EXPECT_EQ(back.carries, s.carries);
+  EXPECT_EQ(back.gone, s.gone);
+  ASSERT_EQ(back.entries.size(), s.entries.size());
+  for (std::size_t i = 0; i < s.entries.size(); ++i) {
+    const cvc::pose_entry &a = s.entries[i], &b = back.entries[i];
+    EXPECT_EQ(b.slot, a.slot);
+    EXPECT_EQ(b.pid, a.pid);
+    EXPECT_EQ(std::vector<std::int32_t>({b.x, b.y, b.z, b.vx, b.vy, b.vz, b.qw, b.qx, b.qy, b.qz,
+                                         b.wx, b.wy, b.wz, b.steer}),
+              std::vector<std::int32_t>({a.x, a.y, a.z, a.vx, a.vy, a.vz, a.qw, a.qx, a.qy, a.qz,
+                                         a.wx, a.wy, a.wz, a.steer}));
+    EXPECT_EQ(b.joints, a.joints);
+  }
+  EXPECT_EQ(back.entries[0].joints, g1_block(0.3));
+  EXPECT_EQ(back.entries[1].x, -2000000) << "a negative millimetre count, zigzagged";
+
+  cvc::pose_snapshot untouched;
+  untouched.seq = 99;
+  EXPECT_FALSE(cvc::decode_pose_snapshot_frame(bytes.data(), 3, untouched)) << "cut short";
+  const std::string not_a_frame = "\xff\xff\xff";
+  EXPECT_FALSE(cvc::decode_pose_snapshot_frame(not_a_frame.data(), not_a_frame.size(), untouched));
+  EXPECT_EQ(untouched.seq, 99u);
 }

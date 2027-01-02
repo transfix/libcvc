@@ -20,6 +20,7 @@
 #include <cvc/ariadne/sandbox_process.h> // kSandboxPidShift
 #include <cvc/ariadne/sandbox_programs.h>
 #include <cvc/ariadne/sandbox_rasters.h>   // SH17d-5 its rasters' frames, to the shell
+#include <cvc/ariadne/sandbox_replica.h>   // SH17d-10 SandboxOutputHandles
 #include <cvc/ariadne/stream_intrinsics.h> // bind_raster_intrinsics
 #include <cvc/core/app.h>
 #include <cvc/state/state.h>
@@ -29,6 +30,7 @@
 #include <cvc/state/state_exec/builtins.h>
 #include <cvc/state/state_exec/exceptions.h>
 #include <cvc/state/state_exec/intrinsics.h>
+#include <cvc/state/state_exec/process_snapshot.h>
 #include <cvc/state/state_exec/value_cbor.h>
 #include <deque>
 #include <map>
@@ -322,8 +324,11 @@ struct SandboxPrograms::Impl {
                    const std::string &name, const std::string &verb, bool future) {
     std::string cbor;
     try {
-      cbor = se::encode_cbor(se::make_list(std::vector<se::value_t>(args.begin(), args.end())),
-                             symbols());
+      // SH17d-10 an output of its data crosses by reference, for the shell to put the store's.
+      SandboxOutputHandles outputs;
+      se::cbor_options o = symbols();
+      o.handles = &outputs;
+      cbor = se::encode_cbor(se::make_list(std::vector<se::value_t>(args.begin(), args.end())), o);
     } catch (const std::invalid_argument &e) {
       throw se::dsl_error("TypeError", name + ": " + e.what() +
                                            ": only plain values cross to the shell "
@@ -462,7 +467,10 @@ struct SandboxPrograms::Impl {
     opts.owner = owner;
     opts.owner_root = root;
     opts.root_path = ctx->ictx.root_path;
-    opts.account = ctx->account;
+    // init: runs to its own caps, as the shell's run_init does at a load: it draws on no frame
+    // budget, so a document's setup is not held across frames here when it is not in the shell.
+    if (!init)
+      opts.account = ctx->account;
     opts.max_steps = init ? kSandboxInitMaxSteps
                           : static_cast<std::uint64_t>(
                                 std::max<std::int64_t>(0, integer(field(msg, "max_steps"))));
@@ -499,11 +507,14 @@ struct SandboxPrograms::Impl {
     }
     filling_init = false;
     // A child it spawns or forks runs in a context of its own made from its parent's, reaped once
-    // it ends; init:'s children get init:'s verbs, as in the shell's init lane.
-    ctx->ictx.spawn_context = [this, init, notify = ctx->notify](const se::intrinsics_context &p) {
+    // it ends; init:'s children get init:'s verbs, as in the shell's init lane, and its mark and
+    // grant (ProgramContext::no_programs, proc_grant).
+    ctx->ictx.spawn_context = [this, init, notify = ctx->notify, no = ctx->no_programs,
+                               grant = ctx->proc_grant](const se::intrinsics_context &p) {
       filling_init = init;
       try {
-        se::spawn_setup s = programs->spawn_child(p, notify, nullptr, nullptr, &children);
+        se::spawn_setup s =
+            programs->spawn_child(p, notify, nullptr, no, grant, nullptr, &children);
         filling_init = false;
         return s;
       } catch (...) {
@@ -859,9 +870,9 @@ struct SandboxPrograms::Impl {
       const auto info = sched.get_process_info(pid);
       if (info && !se::is_finished(info->status))
         return false;
-      if (info && info->status == se::process_status::killed)
-        warn("ari: on: spawned program did not complete: " +
-             sched.get_exit_error(pid).value_or("killed"));
+      const std::string why = sched.get_exit_error(pid).value_or("killed");
+      if (info && info->status == se::process_status::killed && why != se::kMovedExitError)
+        warn("ari: on: spawned program did not complete: " + why); // a moved one goes on
       else if (info && info->status == se::process_status::failed)
         warn("ari: on: spawned program failed: " +
              failure_report(sched.get_exit_exception(pid), sched.get_exit_error(pid)));

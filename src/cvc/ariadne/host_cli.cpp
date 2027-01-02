@@ -19,6 +19,9 @@
 #include <cvc/net/net_policy.h>
 #include <cvc/net/oidc.h>
 #include <cvc/state/state.h> // state_exec.policy (--exec-policy)
+#ifdef CVC_ENABLE_WS
+#include <cvc/state/state_transport_ws.h> // dials_wss: --relay's help names wss:// where it holds
+#endif
 
 namespace cvc {
 namespace ariadne {
@@ -47,10 +50,13 @@ constexpr const char *kValueFlags[] = {"--prefix",
                                        "--credential-env",
                                        "--e2ee-store",
                                        "--settings-dir",
+                                       "--appearance",
                                        "--settle",
                                        "--click",
+                                       "--input",
                                        "--timeout",
                                        "--action-time",
+                                       "--max-steps",
                                        "--log",
                                        "--coverage",
                                        "--oidc-issuer",
@@ -63,12 +69,15 @@ constexpr const char *kValueFlags[] = {"--prefix",
                                        "--relay-room",
                                        "--relay-ca",
                                        "--relay-credential"};
-constexpr const char *kBoolFlags[] = {"--no-mouse", "--ansi", "--net", "--no-browser",
-                                      "--no-saved-settings"};
+constexpr const char *kBoolFlags[] = {
+    "--no-mouse", "--ansi", "--net", "--no-browser", "--no-saved-settings", kProcAllowAnyFlag};
 
 bool is_general_flag(const std::string &a) {
   const std::string name = a.substr(0, a.find('='));
   for (const char *f : kValueFlags)
+    if (name == f)
+      return true;
+  for (const char *f : kProcValueFlags)
     if (name == f)
       return true;
   for (const char *f : kBoolFlags)
@@ -108,6 +117,8 @@ po::options_description describe(const std::vector<std::string> &extra_flags) {
   desc.add_options()("help,h", po::bool_switch());
   for (const char *f : kValueFlags)
     desc.add_options()(f + 2, po::value<std::string>());
+  for (const char *f : kProcValueFlags)
+    desc.add_options()(f + 2, po::value<std::string>());
   for (const char *f : kBoolFlags)
     desc.add_options()(f + 2, po::bool_switch());
   for (const std::string &f : extra_flags)
@@ -132,6 +143,8 @@ bool apply(const po::option &opt, HostOptions &o) {
     o.net.oidc.no_browser = true;
   } else if (a == "--no-saved-settings") {
     o.saved_settings = false;
+  } else if (a == kProcAllowAnyFlag) {
+    o.proc.allow_any = true; // a flag only: never a policy line (proc_host.h)
   } else if (!is_general_flag(a)) {
     o.extra_flags.push_back(a); // one of the runtime's own
   } else if (a == "--fps" || a == "--width" || a == "--height" || a == "--frames") {
@@ -147,6 +160,12 @@ bool apply(const po::option &opt, HostOptions &o) {
       return false;
     }
     o.clicks.push_back(value);
+  } else if (a == "--input") {
+    if (value.empty()) {
+      o.error = "--input needs a script file, or - for stdin";
+      return false;
+    }
+    o.input = value;
   } else if (a == "--settle") {
     char *end = nullptr;
     const double t = std::strtod(value.c_str(), &end);
@@ -179,6 +198,14 @@ bool apply(const po::option &opt, HostOptions &o) {
       return false;
     }
     o.action_time = t;
+  } else if (a == "--max-steps") {
+    std::int64_t n = 0;
+    const auto [end, ec] = std::from_chars(value.data(), value.data() + value.size(), n);
+    if (value.empty() || ec != std::errc() || end != value.data() + value.size() || n < 0) {
+      o.error = "--max-steps needs a whole number of steps, 0 or more, not '" + value + "'";
+      return false;
+    }
+    o.max_steps = n;
   } else if (a == "--prefix") {
     o.prefix = value;
   } else if (a == "--component-path") {
@@ -205,6 +232,13 @@ bool apply(const po::option &opt, HostOptions &o) {
       return false;
     }
     o.settings_dir = value;
+  } else if (a == "--appearance") {
+    if (value.empty()) {
+      o.error = "--appearance needs a theme: default, an installed theme's id, or a theme "
+                "document's path";
+      return false;
+    }
+    o.appearance = value;
   } else if (a == "--graphics") {
     if (value != "auto" && value != "kitty" && value != "sixel" && value != "iterm" &&
         value != "color" && value != "mono") {
@@ -224,6 +258,11 @@ bool apply(const po::option &opt, HostOptions &o) {
       return false;
     }
     o.exec_policy = value;
+  } else if (a.rfind("--proc-", 0) == 0) {
+    if (std::string why = apply_proc_flag(o.proc, a, value); !why.empty()) {
+      o.error = why;
+      return false;
+    }
   } else if (a == "--python-path") {
     o.python_path.push_back(value);
   } else if (a == "--relay") {
@@ -391,6 +430,22 @@ HostOptions parse_host_args(int argc, const char *const *argv,
 }
 
 std::string host_flags_help() {
+#ifdef CVC_ENABLE_WS
+  const bool wss = cvc::state_transport_ws::dials_wss();
+#else
+  const bool wss = false;
+#endif
+  const char *relay =
+      wss ? "  --relay URL            join the relay at URL (grpc://, grpcs://, ws:// or wss://),\n"
+            "                         as a relay: block does; the room token is\n"
+            "                         CVC_ARIADNE_ROOM_TOKEN\n"
+          : "  --relay URL            join the relay at URL (grpc://, grpcs:// or ws://), as a\n"
+            "                         relay: block does; the room token is "
+            "CVC_ARIADNE_ROOM_TOKEN\n";
+  const char *relay_ca =
+      wss ? "  --relay-ca FILE        a grpcs:// or wss:// relay's CA certificate (default:\n"
+            "                         gRPC's roots for grpcs://, the system's for wss://)\n"
+          : "  --relay-ca FILE        a grpcs:// relay's CA certificate (default: gRPC's roots)\n";
   return "  --prefix P             the document's state root\n"
          "  --component-path DIR   a cvc:// component search dir (repeatable)\n"
          "  --backend NAME         the terminal backend: ftxui or tvision\n"
@@ -402,6 +457,8 @@ std::string host_flags_help() {
          "  --timeout S            test: fail a document still running after S seconds\n"
          "  --action-time S        test: how long one program may run (default: the --timeout;\n"
          "                         0.1 is a running app's, 0 no limit)\n"
+         "  --max-steps N          test: how many steps one program may take (default 5000,\n"
+         "                         a running app's; 0 no cap; a test's max_steps: wins)\n"
          "  --coverage DIR         write the run's document coverage (ari-coverage/1 shards)\n"
          "                         into DIR, as CVC_ARI_COVERAGE=DIR does\n"
          "  --ansi                 snapshot: keep colour escapes\n"
@@ -417,6 +474,8 @@ std::string host_flags_help() {
          "  --click TEXT           ari snapshot: after the frames, click where TEXT is drawn,\n"
          "                         as the mouse does, and wait for what it starts (repeatable,\n"
          "                         in order); a TEXT never drawn fails the snapshot\n"
+         "  --input FILE           ari snapshot: then play the scripted input in FILE (keys,\n"
+         "                         text, clicks, waits; - for stdin); a failed step fails it\n"
          "  --graphics MODE        images in a terminal: auto, kitty, sixel, iterm, color or mono\n"
          "  --image NAME=FILE      publish FILE's picture as NAME, for image: widgets\n"
          "  --set KEY=VALUE        set the state key KEY (under the document's root) before the\n"
@@ -443,19 +502,22 @@ std::string host_flags_help() {
          "  --no-saved-settings    run: keep nothing across runs (a document's saved: block)\n"
          "  --settings-dir DIR     run: keep a document's saved: settings in DIR, not in the\n"
          "                         user's config dir (cvc/shell)\n"
+         "  --appearance THEME     draw in THEME this run (default, an installed theme's id, or a\n"
+         "                         theme document's path), without the user's overrides; saves\n"
+         "                         nothing\n"
          "  --oidc-issuer ISSUER   documents may sign in (oidc-sign-in) with ISSUER only; allows\n"
          "                         its origin (repeatable)\n"
          "  --oidc-client I=ID     sign in to issuer I as client ID, the launcher's registration\n"
          "                         (repeatable; pins I like --oidc-issuer)\n"
          "  --oidc-redirect-uri U  a browser page's redirect URI (default: the page's own URL)\n"
          "  --no-browser           never open a browser: sign-in uses a device code, and\n"
-         "                         open-url shows the URL instead\n"
+         "                         open-url shows the URL instead\n" +
+         proc_flags_help() +
          "  --python-path DIR      a scripting host (arix, ariglx): put DIR on the embedded\n"
-         "                         Python's sys.path (repeatable)\n"
-         "  --relay URL            join the relay at URL (grpc://, grpcs:// or ws://), as a\n"
-         "                         relay: block does; the room token is CVC_ARIADNE_ROOM_TOKEN\n"
-         "  --relay-room NAME      the relay's room (default: the block's, else standup)\n"
-         "  --relay-ca FILE        a grpcs:// relay's CA certificate (default: gRPC's roots)\n"
+         "                         Python's sys.path (repeatable)\n" +
+         std::string(relay) +
+         "  --relay-room NAME      the relay's room (default: the block's, else standup)\n" +
+         relay_ca +
          "  --relay-credential N   present the host's credential N (an OIDC sign-in's) to the\n"
          "                         relay instead of CVC_ARIADNE_ROOM_TOKEN\n";
 }

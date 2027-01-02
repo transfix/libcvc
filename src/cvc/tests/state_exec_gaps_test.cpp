@@ -514,6 +514,22 @@ TEST_F(BuiltinGapsTest, ListEdgeCases) {
   EXPECT_THROW(eval("(length t)"), std::runtime_error);
 }
 
+// (append l x) adds x to the end of l in place, as one element, and gives l
+// (STATE_EXEC_DEVELOPER_GUIDE.md's List): a list x is one element, not joined to l.
+TEST_F(BuiltinGapsTest, AppendAddsOneElementInPlace) {
+  EXPECT_EQ(eval_int("(begin (set l (list 1)) (append l 2) (length l))"), 2);
+  EXPECT_EQ(eval_int("(begin (set l (list 1)) (append l (list 2 3)) (length l))"), 2);
+  EXPECT_EQ(eval_int("(begin (set l (list 1)) (append l (list 2 3)) (length (nth l 1)))"), 2);
+  EXPECT_EQ(eval_int("(begin (set l (list 1)) (set-nth (append l 2) 0 7) (nth l 0))"), 7);
+  // The guide's for-loop example: each square is one element.
+  EXPECT_EQ(eval_int("(begin (set result (list)) (for x (list 1 2 3 4 5) "
+                     "(set result (append result (* x x)))) (nth result 4))"),
+            25);
+  EXPECT_EQ(eval_int("(begin (set result (list)) (for x (list 1 2 3 4 5) "
+                     "(set result (append result (* x x)))) (length result))"),
+            5);
+}
+
 TEST_F(BuiltinGapsTest, SliceClamping) {
   EXPECT_THROW(eval("(slice (list 1))"), std::runtime_error);
   EXPECT_EQ(eval_int("(length (slice (list 1 2 3) -1 2))"), 2);

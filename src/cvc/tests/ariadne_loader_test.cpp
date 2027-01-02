@@ -1986,6 +1986,77 @@ windows:
   EXPECT_TRUE(pic.background.color.set);
 }
 
+// ARIADNE_SPEC.md 10.2 `font:` on any widget: a family's name, or a map of family, size (px at UI
+// size 100 %, or a percent), weight (100 to 900, normal or bold) and style. What it can't read
+// warns and stays unset, so the widget keeps the font around it.
+TEST(AriadneLoader, FontParses) {
+  SKIP_WITHOUT_YAML();
+  LoadResult r = fresh_load(R"ari(
+meta: { min_libcvc: "0.0.0" }
+windows:
+  - window: W
+    font: Liberation Sans
+    children:
+      - type: group
+        font: mono
+        children:
+          - text: inside
+      - type: group
+        font: { size: 24, weight: bold, style: italic }
+      - type: group
+        font: { family: ui, size: "50%", weight: 300, style: normal }
+      - type: group
+        font: { size: -3, weight: heavy, style: oblique, colour: red }
+      - text: sized
+        font: 20
+      - text: plain
+)ari");
+  ASSERT_TRUE(r.ok) << r.error;
+  const Widget *win = find(r.root, Kind::Window);
+  ASSERT_NE(win, nullptr);
+  EXPECT_EQ(win->font.family, "Liberation Sans");
+  EXPECT_FALSE(win->font.size.is_set());
+  ASSERT_EQ(win->children.size(), 6u);
+  const WidgetFont &mono = win->children[0].font;
+  EXPECT_EQ(mono.family, "mono");
+  EXPECT_FALSE(win->children[0].children[0].font.any()); // inherited at draw time, not copied
+  const WidgetFont &big = win->children[1].font;
+  EXPECT_TRUE(big.family.empty());
+  EXPECT_EQ(big.size.unit, Unit::Px);
+  EXPECT_FLOAT_EQ(big.size.value, 24.0f);
+  EXPECT_EQ(big.weight, 700);
+  EXPECT_EQ(big.italic, 1);
+  const WidgetFont &half = win->children[2].font;
+  EXPECT_EQ(half.family, "ui");
+  EXPECT_EQ(half.size.unit, Unit::Percent);
+  EXPECT_FLOAT_EQ(half.size.value, 50.0f);
+  EXPECT_EQ(half.weight, 300);
+  EXPECT_EQ(half.italic, 0);
+  EXPECT_FALSE(win->children[3].font.any());
+  EXPECT_TRUE(has_warning(r, "font size: '-3' is not px above 0"));
+  EXPECT_TRUE(has_warning(r, "font weight: 'heavy' is not 100 to 900"));
+  EXPECT_TRUE(has_warning(r, "font style: 'oblique' is not normal or italic"));
+  EXPECT_TRUE(has_warning(r, "font: has no key 'colour'"));
+  EXPECT_FALSE(win->children[4].font.any());
+  EXPECT_TRUE(has_warning(r, "font: '20' is not a family's name"));
+  EXPECT_FALSE(win->children[5].font.any());
+  EXPECT_EQ(loader_warnings(r).size(), 5u) << ::testing::PrintToString(r.warnings);
+  // The schema (where it is built) reports the bad ones, and nothing about the forms it takes.
+  const auto schema_at = [&r](const std::string &prefix) {
+    for (const SchemaIssue &i : r.schema_issues)
+      if (i.pointer.rfind(prefix, 0) == 0)
+        return true;
+    return false;
+  };
+  if (have_jsonschema()) {
+    EXPECT_TRUE(schema_at("/windows/0/children/3/font"));
+    EXPECT_TRUE(schema_at("/windows/0/children/4/font"));
+    for (const char *ok : {"/windows/0/font", "/windows/0/children/0/font",
+                           "/windows/0/children/1/font", "/windows/0/children/2/font"})
+      EXPECT_FALSE(schema_at(ok)) << ok << ": " << ::testing::PrintToString(r.warnings);
+  }
+}
+
 TEST(AriadneLoader, BareScalarsAndLiteralVsBoundText) {
   SKIP_WITHOUT_YAML();
   LoadResult r = fresh_load(R"(
@@ -3023,6 +3094,74 @@ scene:
   EXPECT_EQ(c->sdf_algorithm, "v2");
   EXPECT_EQ(c->source_sdf_mesh, "stanford.bunny"); // a custom node type reads the same source
   EXPECT_FALSE(c->props.has("source"));            // ... which the built-in parser consumed
+}
+
+// §5.4 Level of detail. `lod: true` / `false` stays a scalar in props (the realizer reads it).
+// `lod: { rungs }` on a built-in node puts each rung's nodes into its children, marked with their
+// rung. Its errors are made monotone, and a rung node's body: is dropped. A custom type's lod: map
+// stays its own, in props.
+TEST(AriadneScene, LodRungs) {
+  SKIP_WITHOUT_YAML();
+  LoadResult r = fresh_load(R"(
+meta: { min_libcvc: "0.0.0" }
+scene:
+  nodes:
+    - node: mesh
+      source: { file: m.ply }
+      lod: true
+    - node: tile
+      type: group
+      children:
+        - { node: always, type: group }
+      lod:
+        bounds: [-1, -1, -1, 1, 1, 1]
+        rungs:
+          - error_m: 0
+            nodes:
+              - { node: q0, source: { file: q0.ply }, material: { texture: q0.jpg } }
+              - { node: q1, source: { file: q1.ply }, body: { motion: static, shape: box } }
+          - error_m: 500
+            nodes:
+              - { node: whole, source: { file: tile.ply } }
+          - error_m: 100
+    - node: layer
+      type: entity_layer
+      lod: { near_cap: 4 }
+)");
+  ASSERT_TRUE(r.ok) << r.error;
+  const SceneNode *mesh = find_scene_node(r.scene.nodes, "mesh");
+  ASSERT_NE(mesh, nullptr);
+  EXPECT_TRUE(mesh->props.flag("lod", false));
+  EXPECT_TRUE(mesh->lod_errors.empty());
+  const SceneNode *tile = find_scene_node(r.scene.nodes, "tile");
+  ASSERT_NE(tile, nullptr);
+  EXPECT_EQ(tile->lod_errors, (std::vector<double>{0.0, 500.0, 500.0})); // 100 raised to 500
+  EXPECT_TRUE(tile->lod_has_bounds);
+  EXPECT_DOUBLE_EQ(tile->lod_bounds[0], -1.0);
+  EXPECT_DOUBLE_EQ(tile->lod_bounds[5], 1.0);
+  ASSERT_EQ(tile->children.size(), 4u);
+  EXPECT_EQ(tile->children[0].id, "always");
+  EXPECT_EQ(tile->children[0].lod_rung, -1);
+  EXPECT_EQ(tile->children[1].id, "q0");
+  EXPECT_EQ(tile->children[1].lod_rung, 0);
+  EXPECT_EQ(tile->children[1].material_texture, "q0.jpg");
+  EXPECT_EQ(tile->children[2].id, "q1");
+  EXPECT_EQ(tile->children[2].lod_rung, 0);
+  EXPECT_FALSE(tile->children[2].body.present); // no physics in a rung
+  EXPECT_EQ(tile->children[3].id, "whole");
+  EXPECT_EQ(tile->children[3].lod_rung, 1);
+  bool below = false, body = false;
+  for (const std::string &w : r.warnings) {
+    below = below || w.find("error_m is below") != std::string::npos;
+    body = body || w.find("not supported in a lod: rung") != std::string::npos;
+  }
+  EXPECT_TRUE(below);
+  EXPECT_TRUE(body);
+  const SceneNode *layer = find_scene_node(r.scene.nodes, "layer");
+  ASSERT_NE(layer, nullptr);
+  EXPECT_TRUE(layer->lod_errors.empty());
+  ASSERT_NE(layer->props.find("lod"), nullptr);
+  EXPECT_TRUE(layer->props.find("lod")->is_map());
 }
 
 // material: { texture: <uri> } — an image sampled through the mesh UVs.
@@ -4999,28 +5138,28 @@ TEST(AriadneLoader, CustomTopLevelBlockRegistered) {
   SKIP_WITHOUT_YAML();
   cvc::app app;
   // Capture-free parser (the registry is process-global and outlives this test).
-  register_ari_block(app, "theme", [](const Value &content, LoadResult &out) {
-    out.extras.emplace_back("theme", content);
-    out.warnings.push_back("theme applied: " + content.str("name"));
+  register_ari_block(app, "mood", [](const Value &content, LoadResult &out) {
+    out.extras.emplace_back("mood", content);
+    out.warnings.push_back("mood applied: " + content.str("name"));
   });
-  EXPECT_TRUE(has_ari_block(app, "theme"));
+  EXPECT_TRUE(has_ari_block(app, "mood"));
   LoadResult r = load_string(app, R"(
 meta: { min_libcvc: "0.0.0" }
-theme:
+mood:
   name: midnight
   accent: [0.1, 0.2, 0.3]
 windows: [ { window: W, children: [ { text: "x" } ] } ]
 )");
   ASSERT_TRUE(r.ok) << r.error;
   ASSERT_EQ(r.extras.size(), 1u);
-  EXPECT_EQ(r.extras[0].first, "theme");
+  EXPECT_EQ(r.extras[0].first, "mood");
   EXPECT_EQ(r.extras[0].second.str("name"), "midnight");
   const Value *accent = r.extras[0].second.find("accent");
   ASSERT_NE(accent, nullptr);
   EXPECT_TRUE(accent->is_seq());
   bool warned = false;
   for (const std::string &w : r.warnings)
-    if (w.find("theme applied: midnight") != std::string::npos)
+    if (w.find("mood applied: midnight") != std::string::npos)
       warned = true;
   EXPECT_TRUE(warned);
   EXPECT_NE(find(r.root, Kind::Window), nullptr); // the built-in windows block still parsed
@@ -5260,10 +5399,11 @@ tests:
 )");
   ASSERT_TRUE(r.ok) << r.error;
   ASSERT_EQ(r.tests.size(), 2u);
-  EXPECT_EQ(r.tests[0].first, "zeta");
-  EXPECT_EQ(r.tests[0].second, "(assert true)");
-  EXPECT_EQ(r.tests[1].first, "alpha");
-  EXPECT_NE(r.tests[1].second.find("(assert (= 1 1))"), std::string::npos);
+  EXPECT_EQ(r.tests[0].name, "zeta");
+  EXPECT_EQ(r.tests[0].program, "(assert true)");
+  EXPECT_FALSE(r.tests[0].max_steps); // the run's cap
+  EXPECT_EQ(r.tests[1].name, "alpha");
+  EXPECT_NE(r.tests[1].program.find("(assert (= 1 1))"), std::string::npos);
   for (const std::string &w : r.warnings)
     EXPECT_EQ(w.find("tests:"), std::string::npos) << w;
 }
@@ -5290,9 +5430,58 @@ tests:
 )");
   ASSERT_TRUE(entry.ok) << entry.error;
   ASSERT_EQ(entry.tests.size(), 1u);
-  EXPECT_EQ(entry.tests[0].first, "good");
-  EXPECT_TRUE(has_warning(entry, "tests: 'nested' must be a non-empty scalar"));
-  EXPECT_TRUE(has_warning(entry, "tests: 'empty' must be a non-empty scalar"));
+  EXPECT_EQ(entry.tests[0].name, "good");
+  EXPECT_TRUE(has_warning(entry, "tests: 'nested': 'not' is not one of run, max_steps"));
+  EXPECT_TRUE(has_warning(entry, "tests: 'nested' must be a non-empty state_exec program"));
+  EXPECT_TRUE(has_warning(entry, "tests: 'empty' must be a non-empty state_exec program"));
+}
+
+// A test may be a map: its program in run:, and max_steps:, the step cap it runs under in place of
+// the run's (0: none). A bad cap warns and leaves the run's.
+TEST(AriadneTests, AMapGivesItsOwnStepCap) {
+  SKIP_WITHOUT_YAML();
+  LoadResult r = fresh_load(R"(
+meta: { min_libcvc: "0.0.0" }
+tests:
+  plain: (assert true)
+  heavy:
+    max_steps: 50000
+    run: |
+      (assert (= 1 1))
+  free: { run: (assert true), max_steps: 0 }
+  capless: { run: (assert true) }
+  bad_cap: { run: (assert true), max_steps: lots }
+  negative: { run: (assert true), max_steps: -5 }
+  no_run: { max_steps: 10 }
+  typo: { run: (assert true), max_step: 10 }
+)");
+  ASSERT_TRUE(r.ok) << r.error;
+  ASSERT_EQ(r.tests.size(), 7u); // all but no_run; typo runs, under the run's cap
+  EXPECT_EQ(r.tests[0].name, "plain");
+  EXPECT_FALSE(r.tests[0].max_steps);
+  EXPECT_EQ(r.tests[1].name, "heavy");
+  EXPECT_EQ(r.tests[1].program, "(assert (= 1 1))\n");
+  ASSERT_TRUE(r.tests[1].max_steps);
+  EXPECT_EQ(*r.tests[1].max_steps, 50000u);
+  EXPECT_EQ(r.tests[2].name, "free");
+  ASSERT_TRUE(r.tests[2].max_steps);
+  EXPECT_EQ(*r.tests[2].max_steps, 0u);
+  EXPECT_EQ(r.tests[3].name, "capless");
+  EXPECT_FALSE(r.tests[3].max_steps);
+  EXPECT_EQ(r.tests[4].name, "bad_cap");
+  EXPECT_FALSE(r.tests[4].max_steps) << "the run's cap";
+  EXPECT_TRUE(has_warning(r, "tests: 'bad_cap': max_steps: is a whole number of steps, 0 for no "
+                             "cap, not 'lots'"));
+  EXPECT_EQ(r.tests[5].name, "negative");
+  EXPECT_FALSE(r.tests[5].max_steps);
+  EXPECT_TRUE(has_warning(r, "tests: 'negative': max_steps: is a whole number of steps"));
+  EXPECT_TRUE(has_warning(r, "tests: 'no_run' must be a non-empty state_exec program, or a map "
+                             "whose run: is one"));
+  EXPECT_TRUE(has_warning(r, "tests: 'typo': 'max_step' is not one of run, max_steps"));
+  EXPECT_EQ(r.tests[6].name, "typo");
+  EXPECT_FALSE(r.tests[6].max_steps);
+  for (const TestSpec &t : r.tests)
+    EXPECT_NE(t.name, "no_run");
 }
 
 TEST(AriadneInit, NonScalarInitWarns) {
@@ -7834,6 +8023,218 @@ windows:
   EXPECT_EQ(b->tooltip, "run the thing");
 }
 
+// §10.2 `tooltip:` as a map: text: is the tooltip, and the rest how it looks.
+TEST(AriadneReactive, TooltipMapParsesItsOptions) {
+  SKIP_WITHOUT_YAML();
+  LoadResult r = fresh_load(R"(
+windows:
+  - window: W
+    children:
+      - button: Go
+        tooltip:
+          text: (concat 'run ' name)
+          width: 320
+          max_width: 40%
+          max_height: 200
+          font: {family: Inter, size: 18, weight: 600}
+          color: "#ff0000"
+          background: [0, 0, 1]
+          border: {bind: edge}
+          padding: [8, 4]
+          image: {src: pic, bind: pic_key, auth: tok, status: pic_status}
+          x-note: anyone's
+      - button: Plain
+        tooltip: {text: just words}
+      - button: Bare
+        tooltip:
+          image: https://example.com/a.png
+          border: none
+          padding: 6
+)");
+  ASSERT_TRUE(r.ok) << r.error;
+  const Widget *b = find(r.root, Kind::Button, "Go");
+  ASSERT_NE(b, nullptr);
+  EXPECT_EQ(b->tooltip, "(concat 'run ' name)");
+  const TooltipSpec &sp = b->tooltip_spec;
+  const TooltipOptions &o = sp.look;
+  EXPECT_TRUE(sp.any());
+  EXPECT_FLOAT_EQ(o.width.value, 320.0f);
+  EXPECT_FALSE(o.width.percent);
+  EXPECT_FLOAT_EQ(o.max_width.value, 40.0f);
+  EXPECT_TRUE(o.max_width.percent);
+  EXPECT_FLOAT_EQ(o.max_height.value, 200.0f);
+  EXPECT_FALSE(o.height.set());
+  EXPECT_EQ(o.font.family, "Inter");
+  EXPECT_EQ(o.font.size.unit, Unit::Px);
+  EXPECT_FLOAT_EQ(o.font.size.value, 18.0f);
+  EXPECT_EQ(o.font.weight, 600);
+  ASSERT_TRUE(o.color.set);
+  EXPECT_FLOAT_EQ(o.color.rgb[0], 1.0f);
+  EXPECT_FLOAT_EQ(o.color.rgb[2], 0.0f);
+  ASSERT_TRUE(o.background.set);
+  EXPECT_FLOAT_EQ(o.background.rgb[2], 1.0f);
+  EXPECT_FALSE(o.border.set); // read each frame, from its key
+  EXPECT_FALSE(sp.border_src.empty());
+  EXPECT_FALSE(o.no_border);
+  EXPECT_FLOAT_EQ(o.pad_x, 8.0f);
+  EXPECT_FLOAT_EQ(o.pad_y, 4.0f);
+  EXPECT_EQ(sp.image_src, "pic");
+  EXPECT_EQ(sp.image_bind, "pic_key");
+  EXPECT_EQ(sp.image_auth, "tok");
+  EXPECT_EQ(sp.image_status, "pic_status");
+  EXPECT_FALSE(has_warning(r, "tooltip")) << "x- keys are anyone's";
+
+  // text: alone is the tooltip as a scalar is: no options.
+  const Widget *plain = find(r.root, Kind::Button, "Plain");
+  ASSERT_NE(plain, nullptr);
+  EXPECT_EQ(plain->tooltip, "just words");
+  EXPECT_FALSE(plain->tooltip_spec.any());
+
+  // A picture with no text is a tooltip.
+  const Widget *bare = find(r.root, Kind::Button, "Bare");
+  ASSERT_NE(bare, nullptr);
+  EXPECT_TRUE(bare->tooltip.empty());
+  EXPECT_EQ(bare->tooltip_spec.image_src, "https://example.com/a.png");
+  EXPECT_TRUE(bare->tooltip_spec.look.no_border);
+  EXPECT_FLOAT_EQ(bare->tooltip_spec.look.pad_x, 6.0f);
+  EXPECT_FLOAT_EQ(bare->tooltip_spec.look.pad_y, 6.0f);
+}
+
+// §10.2 a key it does not know, or a value that does not read, warns and is left out; the rest
+// of the tooltip stands. One with neither text: nor image: is no tooltip.
+TEST(AriadneReactive, TooltipMapWarnsOfWhatItCannotRead) {
+  SKIP_WITHOUT_YAML();
+  LoadResult r = fresh_load(R"(
+windows:
+  - window: W
+    children:
+      - button: Go
+        tooltip:
+          text: hi
+          colour: red
+          max_width: 140%
+          width: wide
+          font: {size: 0, style: oblique}
+          padding: [1, 2, 3]
+          border: nope
+      - button: Empty
+        tooltip: {width: 300}
+)");
+  ASSERT_TRUE(r.ok) << r.error;
+  EXPECT_TRUE(has_warning(r, "'Go' tooltip has no key 'colour'"));
+  EXPECT_TRUE(has_warning(r, "'Go' tooltip max_width:"));
+  EXPECT_TRUE(has_warning(r, "'Go' tooltip width:"));
+  EXPECT_TRUE(has_warning(r, "'Go' tooltip font size: '0'"));
+  EXPECT_TRUE(has_warning(r, "'Go' tooltip font style: 'oblique'"));
+  EXPECT_TRUE(has_warning(r, "'Go' tooltip padding:"));
+  EXPECT_TRUE(has_warning(r, "'Go' tooltip border:"));
+  const Widget *b = find(r.root, Kind::Button, "Go");
+  ASSERT_NE(b, nullptr);
+  EXPECT_EQ(b->tooltip, "hi");
+  EXPECT_FALSE(b->tooltip_spec.look.max_width.set());
+  EXPECT_FALSE(b->tooltip_spec.look.width.set());
+  EXPECT_FALSE(b->tooltip_spec.look.font.any());
+  EXPECT_LT(b->tooltip_spec.look.pad_x, 0.0f);
+  EXPECT_FALSE(b->tooltip_spec.look.border.set);
+
+  EXPECT_TRUE(has_warning(r, "'Empty' tooltip has neither text: nor image:"));
+  const Widget *e = find(r.root, Kind::Button, "Empty");
+  ASSERT_NE(e, nullptr);
+  EXPECT_TRUE(e->tooltip.empty());
+  EXPECT_FALSE(e->tooltip_spec.any());
+}
+
+// §10.2 a tooltip's font: takes a widget's font:'s forms ($defs/font): a family's name, or a map
+// of family, size (px, or a percent), weight (100 to 900, normal or bold) and style. It is the
+// tooltip's alone, not the widget's. A part it can't read warns, names the tooltip, and is left
+// out; the rest of the font stands.
+TEST(AriadneReactive, TooltipFontTakesAWidgetFontsForms) {
+  SKIP_WITHOUT_YAML();
+  LoadResult r = fresh_load(R"(
+windows:
+  - window: W
+    children:
+      - button: Mono
+        tooltip: {text: a, font: mono}
+      - button: Styled
+        font: {size: 20}
+        tooltip:
+          text: b
+          font: {family: Liberation Sans, size: "125%", weight: bold, style: italic}
+      - button: Plain
+        tooltip: {text: c, font: {size: 13, weight: normal, style: normal}}
+      - button: Light
+        tooltip: {text: d, font: {weight: 300}}
+      - button: Number
+        tooltip: {text: e, font: 14}
+      - button: Parts
+        tooltip: {text: f, font: {size: "0%", weight: 950, family: mono, x-note: hi}}
+      - button: List
+        tooltip: {text: g, font: [mono]}
+)");
+  ASSERT_TRUE(r.ok) << r.error;
+  const auto font_of = [&r](const char *label) {
+    const Widget *w = find(r.root, Kind::Button, label);
+    EXPECT_NE(w, nullptr) << label;
+    return w ? w->tooltip_spec.look.font : WidgetFont{};
+  };
+  const WidgetFont mono = font_of("Mono");
+  EXPECT_EQ(mono.family, "mono");
+  EXPECT_FALSE(mono.size.is_set());
+  EXPECT_EQ(mono.weight, 0);
+  EXPECT_EQ(mono.italic, -1);
+
+  const WidgetFont styled = font_of("Styled");
+  EXPECT_EQ(styled.family, "Liberation Sans");
+  EXPECT_EQ(styled.size.unit, Unit::Percent);
+  EXPECT_FLOAT_EQ(styled.size.value, 125.0f);
+  EXPECT_EQ(styled.weight, 700);
+  EXPECT_EQ(styled.italic, 1);
+  const Widget *sw = find(r.root, Kind::Button, "Styled");
+  ASSERT_NE(sw, nullptr);
+  EXPECT_FLOAT_EQ(sw->font.size.value, 20.0f) << "the widget's own font: is its own";
+  EXPECT_TRUE(sw->font.family.empty() && sw->font.weight == 0 && sw->font.italic < 0)
+      << "and the tooltip's is not copied onto it";
+
+  const WidgetFont plain = font_of("Plain");
+  EXPECT_EQ(plain.size.unit, Unit::Px);
+  EXPECT_FLOAT_EQ(plain.size.value, 13.0f);
+  EXPECT_EQ(plain.weight, 400);
+  EXPECT_EQ(plain.italic, 0);
+  EXPECT_EQ(font_of("Light").weight, 300);
+
+  EXPECT_FALSE(font_of("Number").any());
+  EXPECT_TRUE(has_warning(r, "'Number' tooltip font: '14' is not a family's name"));
+  const WidgetFont parts = font_of("Parts");
+  EXPECT_EQ(parts.family, "mono") << "the part it reads stands";
+  EXPECT_FALSE(parts.size.is_set());
+  EXPECT_EQ(parts.weight, 0);
+  EXPECT_TRUE(has_warning(r, "'Parts' tooltip font size: '0%' is not a percent above 0"));
+  EXPECT_TRUE(has_warning(r, "'Parts' tooltip font weight: '950' is not 100 to 900"));
+  EXPECT_TRUE(has_warning(r, "'Parts' tooltip font: has no key 'x-note'"));
+  EXPECT_FALSE(font_of("List").any());
+  EXPECT_TRUE(has_warning(r, "'List' tooltip font: must be a family's name or a map"));
+  const std::vector<std::string> said = loader_warnings(r);
+  EXPECT_EQ(std::count_if(said.begin(), said.end(),
+                          [](const std::string &w) { return w.find(" tooltip font") != w.npos; }),
+            5)
+      << ::testing::PrintToString(r.warnings);
+  // The schema (where it is built) takes the same forms ($defs/font) and reports the bad ones.
+  const auto schema_at = [&r](const std::string &prefix) {
+    for (const SchemaIssue &i : r.schema_issues)
+      if (i.pointer.rfind(prefix, 0) == 0)
+        return true;
+    return false;
+  };
+  if (have_jsonschema()) {
+    for (int bad : {4, 5, 6})
+      EXPECT_TRUE(schema_at("/windows/0/children/" + std::to_string(bad) + "/tooltip")) << bad;
+    for (int ok : {0, 1, 2, 3})
+      EXPECT_FALSE(schema_at("/windows/0/children/" + std::to_string(ok) + "/tooltip"))
+          << ok << ": " << ::testing::PrintToString(r.warnings);
+  }
+}
+
 TEST(AriadneReactive, VisibleWhenOnCustomWidgetIsConsumedNotAProp) {
   SKIP_WITHOUT_YAML();
   // visible_when is a common field for EVERY kind, custom included — it must be captured
@@ -7912,6 +8313,147 @@ TEST(AriadneChannels, LintDefaultsStrict) {
   EXPECT_FALSE(r.lint.quiet);
 }
 
+// IO-1 (docs/roadmap/ARIADNE_STDIO.md 5.3): a channel's capacity: and full: policy.
+TEST(AriadneChannels, CapacityAndFullParse) {
+  SKIP_WITHOUT_YAML();
+  LoadResult r = fresh_load(R"(
+channels:
+  - plain
+  - channel: jobs
+    capacity: 256
+    full: wait
+  - channel: blobs
+    capacity: 64KiB
+    full: refuse
+  - channel: log
+    full: drop
+  - channel: tiny
+    capacity: 12B
+  - channel: big
+    capacity: 2 MiB
+windows: []
+)");
+  ASSERT_TRUE(r.ok) << r.error;
+  for (const std::string &w : loader_warnings(r))
+    EXPECT_EQ(w.find("channels:"), std::string::npos) << w;
+  ASSERT_EQ(r.channels.size(), 6u);
+  EXPECT_FALSE(r.channels[0].has_flow());
+  EXPECT_TRUE(r.channels[1].has_flow());
+  EXPECT_EQ(r.channels[1].capacity, 256u);
+  EXPECT_FALSE(r.channels[1].capacity_bytes);
+  EXPECT_EQ(r.channels[1].full, "wait");
+  EXPECT_EQ(r.channels[2].capacity, 64u * 1024u);
+  EXPECT_TRUE(r.channels[2].capacity_bytes);
+  EXPECT_EQ(r.channels[2].full, "refuse");
+  EXPECT_TRUE(r.channels[3].has_flow()); // full: alone declares a policy, capacity the default
+  EXPECT_EQ(r.channels[3].capacity, 0u);
+  EXPECT_EQ(r.channels[3].full, "drop");
+  EXPECT_EQ(r.channels[4].capacity, 12u);
+  EXPECT_TRUE(r.channels[4].capacity_bytes);
+  EXPECT_EQ(r.channels[4].full, "");
+  EXPECT_EQ(r.channels[5].capacity, 2u * 1024u * 1024u);
+  EXPECT_TRUE(r.channels[5].capacity_bytes);
+}
+
+// D6a (a default Joe can override): a bad capacity: or full: leaves out the entry's whole policy,
+// its good half too; the channel is still declared, with none.
+TEST(AriadneChannels, ABadCapacityOrFullWarnsAndIsIgnored) {
+  SKIP_WITHOUT_YAML();
+  LoadResult r = fresh_load(R"(
+channels:
+  - channel: zero
+    capacity: 0
+  - channel: words
+    capacity: lots
+  - channel: huge
+    capacity: 2097152
+  - channel: block
+    full: block
+  - channel: half
+    capacity: 8
+    full: sometimes
+  - channel: other_half
+    capacity: none
+    full: refuse
+windows: []
+)");
+  ASSERT_TRUE(r.ok) << r.error;
+  ASSERT_EQ(r.channels.size(), 6u); // each channel is still declared
+  for (const auto &c : r.channels) {
+    EXPECT_FALSE(c.has_flow()) << c.name;
+    EXPECT_EQ(c.capacity, 0u) << c.name << ": a good half stood";
+    EXPECT_EQ(c.full, "") << c.name << ": a good half stood";
+  }
+  EXPECT_TRUE(has_warning(r, "'zero'")) << "capacity 0";
+  EXPECT_TRUE(has_warning(r, "'words'"));
+  EXPECT_TRUE(has_warning(r, "'huge'"));
+  EXPECT_TRUE(has_warning(r, "'block'"));
+  EXPECT_TRUE(has_warning(r, "'half'"));
+  EXPECT_TRUE(has_warning(r, "'other_half'"));
+}
+
+// IO-1b (ARIADNE_STDIO.md 5.5.1): tee:, the channels that get a copy of each message, written as
+// a program names them. A tee alone declares a policy, with the undeclared rule's other half.
+TEST(AriadneChannels, TeeParses) {
+  SKIP_WITHOUT_YAML();
+  LoadResult r = fresh_load(R"(
+channels:
+  - {channel: stdout, tee: [stdout_log, /bus]}
+  - {channel: stdout_log, capacity: 256KiB, full: drop}
+  - {channel: bus, global: true}
+  - {channel: pipe, capacity: 4, full: wait, tee: [stdout_log]}
+windows: []
+)");
+  ASSERT_TRUE(r.ok) << r.error;
+  for (const std::string &w : loader_warnings(r))
+    EXPECT_EQ(w.find("tee"), std::string::npos) << w;
+  ASSERT_EQ(r.channels.size(), 4u);
+  EXPECT_EQ(r.channels[0].tee, (std::vector<std::string>{"stdout_log", "/bus"}));
+  EXPECT_TRUE(r.channels[0].has_flow()) << "a tee alone declares a policy";
+  EXPECT_EQ(r.channels[0].capacity, 0u);
+  EXPECT_EQ(r.channels[0].full, "");
+  EXPECT_TRUE(r.channels[1].tee.empty());
+  EXPECT_EQ(r.channels[3].tee, (std::vector<std::string>{"stdout_log"}));
+  EXPECT_EQ(r.channels[3].full, "wait");
+}
+
+// A bad tee warns, naming its channel, and is ignored whole: more than 8, not a list, a '#'
+// channel, the channel itself (its own name, or /name for a global), an empty or non-text name.
+// A name given twice is only given once.
+TEST(AriadneChannels, ABadTeeWarnsAndIsIgnored) {
+  SKIP_WITHOUT_YAML();
+  LoadResult r = fresh_load(R"(
+channels:
+  - {channel: nine, tee: [a, b, c, d, e, f, g, h, i]}
+  - {channel: scalar, tee: a}
+  - {channel: hash, tee: [a, "doc#tick"]}
+  - {channel: self, tee: [a, self]}
+  - {channel: gself, global: true, tee: [/gself]}
+  - {channel: blank, tee: [a, ""]}
+  - {channel: nested, tee: [a, [b]]}
+  - {channel: twice, tee: [a, b, a]}
+  - a
+  - b
+  - c
+  - d
+  - e
+  - f
+  - g
+  - h
+  - i
+windows: []
+)");
+  ASSERT_TRUE(r.ok) << r.error;
+  ASSERT_GE(r.channels.size(), 8u);
+  for (std::size_t i = 0; i < 7; ++i) {
+    EXPECT_TRUE(r.channels[i].tee.empty()) << r.channels[i].name;
+    EXPECT_FALSE(r.channels[i].has_flow()) << r.channels[i].name;
+    EXPECT_TRUE(has_warning(r, "'" + r.channels[i].name + "' tee")) << r.channels[i].name;
+  }
+  EXPECT_EQ(r.channels[7].tee, (std::vector<std::string>{"a", "b"}));
+  EXPECT_TRUE(has_warning(r, "'twice' tee"));
+}
+
 TEST(AriadneChannels, MountGrantLowersToLinkHole) {
   SKIP_WITHOUT_YAML();
   write_temp_ari("ch_panel.ari", "root: [ { text: hi } ]\n");
@@ -7973,6 +8515,76 @@ windows:
 )");
   EXPECT_FALSE(r.ok); // strict (default): the undeclared "other.chan" fails the load
   EXPECT_NE(r.error.find("other.chan"), std::string::npos);
+}
+
+// IO-1: msg-close and msg-stats name a channel too.
+// IO-1b: each tee: target is checked as a program's channel is: a declared channel, or (/x) a
+// declared global.
+TEST(AriadneChannelLint, ATeeTargetMustBeDeclared) {
+  SKIP_WITHOUT_YAML();
+  LoadResult strict = fresh_load(R"(
+channels:
+  - {channel: out, tee: [missing]}
+windows: []
+)");
+  EXPECT_FALSE(strict.ok);
+  EXPECT_NE(strict.error.find("missing"), std::string::npos) << strict.error;
+  LoadResult warn = fresh_load(R"(
+lint: {channels: warn}
+channels:
+  - {channel: out, tee: [missing]}
+windows: []
+)");
+  ASSERT_TRUE(warn.ok) << warn.error;
+  EXPECT_TRUE(has_warning(warn, "missing"));
+  LoadResult not_global = fresh_load(R"(
+channels:
+  - {channel: out, tee: [/bus]}
+  - bus
+windows: []
+)");
+  EXPECT_FALSE(not_global.ok) << "/bus needs bus declared global: true";
+  EXPECT_NE(not_global.error.find("/bus"), std::string::npos) << not_global.error;
+  LoadResult global = fresh_load(R"(
+channels:
+  - {channel: out, tee: [/bus, log]}
+  - {channel: bus, global: true}
+  - log
+windows: []
+)");
+  EXPECT_TRUE(global.ok) << global.error;
+}
+
+TEST(AriadneChannelLint, MsgCloseAndMsgStatsAreChecked) {
+  SKIP_WITHOUT_YAML();
+  for (const char *verb : {"msg-close", "msg-stats"}) {
+    LoadResult r = fresh_load(std::string(R"(
+channels:
+  - nav.done
+windows:
+  - window: W
+    children:
+      - button: Go
+        on: '()") + verb + R"( "closing.chan")'
+)");
+    EXPECT_FALSE(r.ok) << verb;
+    EXPECT_NE(r.error.find("closing.chan"), std::string::npos) << verb << ": " << r.error;
+  }
+}
+
+// IO-2: stdin, stdout and stderr are reserved names, which a strict document uses undeclared.
+TEST(AriadneChannelLint, TakesTheReservedStdioNames) {
+  SKIP_WITHOUT_YAML();
+  LoadResult r = fresh_load(R"(
+channels:
+  - nav.done
+windows:
+  - window: W
+    children:
+      - button: Go
+        on: '(begin (msg-send "stdout" "x") (msg-recv "stdin") (msg-stats "stderr"))'
+)");
+  EXPECT_TRUE(r.ok) << r.error;
 }
 
 TEST(AriadneChannelLint, SeesChannelsNestedAnyDepth) {
@@ -8100,6 +8712,14 @@ TEST(AriadneChannelLint, InitScriptLinted) {
   LoadResult r = fresh_load("channels:\n  - a\ninit: '(msg-send \"b\" \"x\")'\nwindows: []\n");
   EXPECT_FALSE(r.ok); // the init: script is linted too; "b" is undeclared -> strict fail
   EXPECT_NE(r.error.find("'b'"), std::string::npos);
+}
+
+// A channel written @b is the channel b (a path argument, path_native), so the lint reads it.
+TEST(AriadneChannelLint, AnAtPathChannelIsLinted) {
+  SKIP_WITHOUT_YAML();
+  LoadResult r = fresh_load("channels:\n  - a\ninit: '(msg-send @b \"x\")'\nwindows: []\n");
+  EXPECT_FALSE(r.ok);
+  EXPECT_NE(r.error.find("'b'"), std::string::npos) << r.error;
 }
 
 // A combo's options: may be a list or a reactive expression (a string the read lane evaluates, e.g.
@@ -9361,6 +9981,77 @@ TEST(AriadneFunctions, ImportMergesAndOwnWins) {
   EXPECT_FALSE(has_warning(r, "'one'"));
 }
 
+// §13 a test-only library (meta: test_only) is imported only while the app runs tests
+// (set_test_run, as ari test's DocumentTest does): elsewhere the import is skipped with a warning,
+// its units and functions with it, so a stub never replaces a host's verb in a running app.
+// Loaded as the document itself, it loads either way.
+TEST(AriadneFunctions, ATestOnlyLibraryIsImportedOnlyIntoATestRun) {
+  SKIP_WITHOUT_YAML();
+  const std::string lib =
+      write_temp_ari("fn_test_only_lib.ari", "meta: { min_libcvc: \"0.0.0\", test_only: true }\n"
+                                             "functions: |\n  (defun http-get (url) \"stubbed\")\n"
+                                             "units:\n  stub_panel: { text: stub }\n");
+  const std::string doc = write_temp_ari("fn_test_only_user.ari",
+                                         "meta: { min_libcvc: \"0.0.0\" }\n"
+                                         "import: [fn_test_only_lib.ari, fn_test_only_other.ari]\n"
+                                         "root: [ { text: hi } ]\n");
+  write_temp_ari("fn_test_only_other.ari", "functions: |\n  (defun two () 2)\n");
+  cvc::app app;
+  EXPECT_FALSE(test_run(app)) << "off by default";
+  LoadResult r = load_file(app, doc);
+  ASSERT_TRUE(r.ok) << r.error;
+  EXPECT_EQ(names_of(r.functions), (std::vector<std::string>{"two"})) << "the other import's";
+  EXPECT_TRUE(has_warning(r, "import 'fn_test_only_lib.ari' is a test-only library (meta: "
+                             "test_only), which only a test run (ari test, arigl test) imports"));
+  const LoadResult alone = load_file(app, lib);
+  ASSERT_TRUE(alone.ok) << alone.error;
+  EXPECT_EQ(names_of(alone.functions), (std::vector<std::string>{"http-get"}));
+
+  set_test_run(app, true);
+  EXPECT_TRUE(test_run(app));
+  r = load_file(app, doc);
+  ASSERT_TRUE(r.ok) << r.error;
+  EXPECT_EQ(names_of(r.functions), (std::vector<std::string>{"http-get", "two"}));
+  EXPECT_FALSE(has_warning(r, "test-only"));
+  cvc::app other;
+  EXPECT_FALSE(test_run(other)) << "an app's own";
+}
+
+// The shipped stubs (src/cvc/ariadne/testing): cvc://testing/stubs.ari and room.ari import clean
+// into a test run, room.ari bringing stubs.ari, and neither imports into anything else.
+TEST(AriadneFunctions, TheShippedStubsImportIntoATestRunOnly) {
+  SKIP_WITHOUT_YAML();
+  cvc::app app;
+  if (!register_source_components(app))
+    GTEST_SKIP() << "component sources not found";
+  const std::string doc = "meta: { min_libcvc: \"0.0.0\" }\n"
+                          "import: [cvc://testing/room.ari]\n"
+                          "root: [ { text: hi } ]\n";
+  LoadResult r = load_string(app, doc);
+  ASSERT_TRUE(r.ok) << r.error;
+  EXPECT_TRUE(r.functions.empty());
+  EXPECT_TRUE(has_warning(r, "is a test-only library"));
+  // Loaded as the document itself, room.ari imports stubs.ari: a test-only library may import
+  // another.
+  const UriResult room = resolve(app, "cvc://testing/room.ari");
+  ASSERT_TRUE(room.ok) << room.error;
+  const LoadResult direct = load_file(app, room.canonical);
+  ASSERT_TRUE(direct.ok) << direct.error;
+  EXPECT_FALSE(has_warning(direct, "test-only"));
+  const std::vector<std::string> own = names_of(direct.functions);
+  EXPECT_NE(std::find(own.begin(), own.end(), "stub-call-or"), own.end());
+  set_test_run(app, true);
+  r = load_string(app, doc);
+  ASSERT_TRUE(r.ok) << r.error;
+  for (const std::string &w : r.warnings)
+    ADD_FAILURE() << w;
+  const std::vector<std::string> names = names_of(r.functions);
+  for (const char *f : {"stub-call", "stub-call-or", "stub-reply", "stub-replies", "stub-raise",
+                        "stub-count", "stub-calls", "stub-last", "stub-reset", "room-fake-message",
+                        "room-fake-join", "chat-rev", "chat-post", "room-roster"})
+    EXPECT_NE(std::find(names.begin(), names.end(), f), names.end()) << f;
+}
+
 TEST(AriadneFunctions, AMountGetsOnlyWhatItIsGranted) {
   SKIP_WITHOUT_YAML();
   write_temp_ari("fn_mod.ari", "functions: |\n  (defun own () 0)\n"
@@ -9534,8 +10225,8 @@ windows:
         context_menu: [{ menu_item: X, on: x }]
 )");
   ASSERT_TRUE(r.ok) << r.error;
-  EXPECT_TRUE(warned(r, "context_menu: goes on a window, a group, a viewport, a table, a tree or "
-                        "the document"));
+  EXPECT_TRUE(warned(r, "context_menu: goes on a window, a group, a viewport, a table, a tree, a "
+                        "canvas or the document"));
   EXPECT_FALSE(find(r.root, Kind::Button, "Go")->context_menu);
   // A map with a key it does not take, a scalar, an id that is not a name.
   r = fresh_load(R"(
@@ -9634,7 +10325,7 @@ root:
   ASSERT_NE(m, nullptr);
   ASSERT_TRUE(m->mounts && m->mounts->opening && m->mounts->processes);
   EXPECT_EQ(m->mounts->opening->open, "catalog");
-  EXPECT_TRUE(m->mounts->processes->own);
+  EXPECT_EQ(m->mounts->processes->own, ProcessesSpec::Own::on);
   const LoadResult bad = fresh_load(R"(meta: { min_libcvc: "0.0.0" }
 root:
   - mounts: apps
@@ -10052,7 +10743,7 @@ windows:
   EXPECT_TRUE(panel->background.any());
   std::size_t ignored = 0;
   for (const std::string &m : loader_warnings(r))
-    ignored += m.find("background: is for a window, overlay or group") != std::string::npos;
+    ignored += m.find("background: is for a window, overlay, group or canvas") != std::string::npos;
   EXPECT_EQ(ignored, 1u);
 }
 
@@ -10241,4 +10932,229 @@ windows:
   const LoadResult other = fresh_load("windows: [\n");
   ASSERT_FALSE(other.ok);
   EXPECT_EQ(other.error.find("YAML reserves"), std::string::npos) << other.error;
+}
+
+// docs/CLEW.md: a document whose dsl: is clew writes its program blocks in clew, and the loader
+// reads each as the s-expressions it reads into, so every host runs them as it runs any other.
+TEST(AriadneLoader, ADslClewDocumentReadsItsProgramBlocksAsClew) {
+  SKIP_WITHOUT_YAML();
+  const LoadResult r = fresh_load(R"(
+meta: { name: T, min_libcvc: "0.0.0" }
+dsl: clew
+functions: |
+  defun double (x)
+    * x 2
+  defun triple (x)
+    * x 3
+init: |
+  state-set "n" (double 21)
+on_tick: |
+  if (state-get "go")
+    state-set "t" (+ (state-get "t") 1)
+tests:
+  doubles: |
+    assert (= (double 2) 4) "double"
+windows:
+  - window: W
+    children:
+      - text: (state-get "n")
+)");
+  ASSERT_TRUE(r.ok) << r.error;
+  for (const std::string &w : r.warnings)
+    ADD_FAILURE() << w;
+  ASSERT_EQ(r.functions.size(), 2u);
+  EXPECT_EQ(r.functions[0].name, "double");
+  EXPECT_EQ(r.functions[0].source, "(defun double (x) (* x 2))");
+  EXPECT_EQ(r.functions[1].name, "triple");
+  EXPECT_EQ(r.init_script, "(state-set \"n\" (double 21))\n");
+  EXPECT_EQ(r.on_tick_script,
+            "(if (state-get \"go\") (state-set \"t\" (+ (state-get \"t\") 1)))\n");
+  ASSERT_EQ(r.tests.size(), 1u);
+  EXPECT_EQ(r.tests[0].name, "doubles");
+  EXPECT_EQ(r.tests[0].program, "(assert (= (double 2) 4) \"double\")\n");
+
+  // dsl: sexp, the default, reads them as written.
+  const LoadResult plain = fresh_load("dsl: sexp\ninit: (state-set \"n\" 1)\n");
+  ASSERT_TRUE(plain.ok) << plain.error;
+  EXPECT_EQ(plain.init_script, "(state-set \"n\" 1)");
+
+  // Any other dsl: fails the load, at its place.
+  const LoadResult lisp = fresh_load("meta: { name: T }\ndsl: lisp\n");
+  ASSERT_FALSE(lisp.ok);
+  EXPECT_NE(lisp.error.find("<string>:2:6: dsl: is sexp or clew, not 'lisp'"), std::string::npos)
+      << lisp.error;
+}
+
+// docs/CLEW.md: under dsl: clew the handlers and predicates of the widgets and key bindings are
+// clew too (kClewHandlerFields), a bare host name stays that name, and a data block (state:) and a
+// widget's other fields are read as written.
+TEST(AriadneLoader, ADslClewDocumentReadsItsHandlersAsClew) {
+  SKIP_WITHOUT_YAML();
+  const LoadResult r = fresh_load(R"(
+meta: { name: T, min_libcvc: "0.0.0" }
+dsl: clew
+state:
+  flags:
+    on: a b c
+windows:
+  - window: W
+    children:
+      - button: Go
+        on: state-set "n" (+ 1 2)
+        visible_when: '@ui.shown'
+      - button: Quit
+        on: quit
+      - text: plain
+        enabled_when: = (state-get "mode") "edit"
+keys:
+  save: { label: Save, key: Ctrl+S, on: state-set "saved" 1 }
+)");
+  ASSERT_TRUE(r.ok) << r.error;
+  for (const std::string &w : r.warnings)
+    ADD_FAILURE() << w;
+  const Widget *go = find(r.root, Kind::Button, "Go");
+  const Widget *quit = find(r.root, Kind::Button, "Quit");
+  const Widget *plain = find(r.root, Kind::Text, "plain");
+  ASSERT_NE(go, nullptr);
+  ASSERT_NE(quit, nullptr);
+  ASSERT_NE(plain, nullptr);
+  EXPECT_EQ(go->on, "(state-set \"n\" (+ 1 2))");
+  EXPECT_EQ(go->visible_when, "@ui.shown");
+  EXPECT_EQ(quit->on, "quit") << "a bare name a host handles";
+  EXPECT_EQ(plain->enabled_when, "(= (state-get \"mode\") \"edit\")");
+  ASSERT_EQ(r.keys.size(), 1u);
+  EXPECT_EQ(r.keys[0].on, "(state-set \"saved\" 1)");
+  const StateSeeds want{{"flags.on", "a b c"}};
+  EXPECT_EQ(r.state_seeds, want) << "state: is data, not a handler";
+
+  // Under dsl: sexp (the default) the same texts are read as written.
+  const LoadResult plain_doc =
+      fresh_load("windows:\n  - window: W\n    children:\n      - button: Go\n"
+                 "        on: (state-set \"n\" 1)\n");
+  ASSERT_TRUE(plain_doc.ok) << plain_doc.error;
+  const Widget *go2 = find(plain_doc.root, Kind::Button, "Go");
+  ASSERT_NE(go2, nullptr);
+  EXPECT_EQ(go2->on, "(state-set \"n\" 1)");
+}
+
+// A text tagged !clew is clew in any document, wherever it is: a widget's field as well as a
+// program block. On a map or a list the tag warns and is ignored.
+TEST(AriadneLoader, ATextTaggedClewIsReadAsClew) {
+  SKIP_WITHOUT_YAML();
+  const LoadResult r = fresh_load(R"(
+meta: { name: T }
+init: !clew |
+  state-set "a" 1
+  state-set "b" 2
+windows:
+  - window: W
+    children:
+      - text: shown
+        visible_when: !clew = (state-get "mode") "edit"
+      - text: plain
+        visible_when: (= 1 1)
+)");
+  ASSERT_TRUE(r.ok) << r.error;
+  EXPECT_EQ(r.init_script, "(state-set \"a\" 1)\n(state-set \"b\" 2)\n");
+  const Widget *shown = find(r.root, Kind::Text, "shown");
+  const Widget *plain = find(r.root, Kind::Text, "plain");
+  ASSERT_NE(shown, nullptr);
+  ASSERT_NE(plain, nullptr);
+  EXPECT_EQ(shown->visible_when, "(= (state-get \"mode\") \"edit\")"); // one line, no newline
+  EXPECT_EQ(plain->visible_when, "(= 1 1)");
+
+  const LoadResult on_map = fresh_load("meta: { name: T }\nstate: !clew { a: 1 }\n");
+  ASSERT_TRUE(on_map.ok) << on_map.error;
+  bool warned = false;
+  for (const std::string &w : on_map.warnings)
+    warned = warned || w.find("<string>:2:8: !clew tags a map, not a text") != std::string::npos;
+  EXPECT_TRUE(warned);
+}
+
+// A clew error fails the load like a YAML error: at its place in the file, read through the
+// field's style; from a string, at the field and its place in the field's text.
+TEST(AriadneLoader, AClewErrorFailsTheLoadAtItsPlace) {
+  SKIP_WITHOUT_YAML();
+  const std::string doc = "meta: { name: T }\n"
+                          "dsl: clew\n"
+                          "init: |\n"
+                          "  if (state-get \"x\")\n"
+                          "  \t  state-set \"y\" 1\n";
+  const LoadResult from_file = fresh_load_file(write_temp_ari("clew_tab.ari", doc));
+  ASSERT_FALSE(from_file.ok);
+  EXPECT_NE(from_file.error.find("clew_tab.ari:5:3: clew: tab in indentation"), std::string::npos)
+      << from_file.error;
+  // Its place, where ari validate reports it.
+  EXPECT_NE(from_file.error_source.find("clew_tab.ari"), std::string::npos);
+  EXPECT_EQ(from_file.error_line, 5);
+  EXPECT_EQ(from_file.error_column, 3);
+
+  const LoadResult from_string = fresh_load(doc);
+  ASSERT_FALSE(from_string.ok);
+  EXPECT_NE(from_string.error.find(
+                "<string>:3:7: clew, at line 2, column 1 of the field: tab in indentation"),
+            std::string::npos)
+      << from_string.error;
+  EXPECT_EQ(from_string.error_line, 0); // no file to read the field's style from
+
+  // A tagged one-line field: its error's column, past the tag.
+  const LoadResult tagged = fresh_load_file(
+      write_temp_ari("clew_paren.ari", "meta: { name: T }\ninit: !clew state-set \"a\" 1)\n"));
+  ASSERT_FALSE(tagged.ok);
+  EXPECT_NE(tagged.error.find("clew_paren.ari:2:"), std::string::npos) << tagged.error;
+  EXPECT_NE(tagged.error.find(": clew: unexpected ')' outside parentheses"), std::string::npos)
+      << tagged.error;
+}
+
+// An import:ed library and a load: fragment are documents: each one's own dsl: and !clew say how
+// its fields are written. A library with a clew error is not imported, with a warning; a fragment
+// with one is not mounted.
+TEST(AriadneLoader, ImportsAndFragmentsReadTheirOwnClewFields) {
+  SKIP_WITHOUT_YAML();
+  write_temp_ari("clew_lib.ari", R"(
+dsl: clew
+functions: |
+  defun twice (x)
+    * x 2
+)");
+  write_temp_ari("clew_bad_lib.ari", "dsl: clew\nfunctions: |\n  defun f (x)\n  \t* x 2\n");
+  write_temp_ari("clew_frag.ari", R"(
+root:
+  - text: framed
+    visible_when: !clew state-get "{flag}"
+)");
+  write_temp_ari("clew_bad_frag.ari", "root:\n  - text: never\n    visible_when: !clew + 1 2)\n");
+  const std::string main = write_temp_ari("clew_main.ari", R"(
+meta: { name: T }
+import: [clew_lib.ari, clew_bad_lib.ari]
+init: (state-set "n" (twice 2))
+windows:
+  - window: W
+    children:
+      - load: clew_frag.ari
+        args: { flag: ui.on }
+      - load: clew_bad_frag.ari
+)");
+  const LoadResult r = fresh_load_file(main);
+  ASSERT_TRUE(r.ok) << r.error;
+  ASSERT_EQ(r.functions.size(), 1u);
+  EXPECT_EQ(r.functions[0].name, "twice");
+  EXPECT_EQ(r.functions[0].source, "(defun twice (x) (* x 2))");
+  // The main document's dsl: is sexp: its init: is read as written.
+  EXPECT_EQ(r.init_script, "(state-set \"n\" (twice 2))");
+  const Widget *framed = find(r.root, Kind::Text, "framed");
+  ASSERT_NE(framed, nullptr);
+  EXPECT_EQ(framed->visible_when, "(state-get \"ui.on\")"); // its args, then clew
+  EXPECT_EQ(find(r.root, Kind::Text, "never"), nullptr);
+  bool lib_warned = false, frag_warned = false;
+  for (const std::string &w : r.warnings) {
+    lib_warned = lib_warned ||
+                 (w.find("import 'clew_bad_lib.ari': ") != std::string::npos &&
+                  w.find("clew_bad_lib.ari:4:3: clew: tab in indentation") != std::string::npos);
+    frag_warned =
+        frag_warned || (w.find("load 'clew_bad_frag.ari': ") != std::string::npos &&
+                        w.find("clew: unexpected ')' outside parentheses") != std::string::npos);
+  }
+  EXPECT_TRUE(lib_warned);
+  EXPECT_TRUE(frag_warned);
 }

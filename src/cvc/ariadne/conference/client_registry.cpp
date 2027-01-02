@@ -26,8 +26,11 @@
 #include <cvc/state/state_call_gate.h>  // a call connection's member
 #include <cvc/state/state_identity.h>   // address_group, unmapped_address
 #include <cvc/state/state_link_stats.h> // state_link_report
-#include <iterator>                     // std::next
+#include <filesystem>
+#include <fstream>
+#include <iterator> // std::next
 #include <random>
+#include <sstream>
 #include <utility>
 
 namespace se = cvc::state_exec;
@@ -314,6 +317,7 @@ void client_registry::update(const std::vector<cvc::state_link_report> &links, d
       rec->active = any;
       take_client(*rec);
       rec->dirty = rec->log_dirty = _dirty = true;
+      ++_saved_changes; // its last seen, as it left
     }
     _admins.erase(it->first); // an elevation ends with its connection
     it = _links.erase(it);
@@ -390,6 +394,7 @@ std::string client_registry::unique_name(const std::string &name, const std::str
 
 client_registry::record &client_registry::admit(const std::string &id, double now_s,
                                                 const std::string &wall) {
+  ++_saved_changes; // a connection opens: a new record, or a returning one's last seen
   if (record *rec = find_mut(id)) {
     // A returning client keeps its name, unless an active client took it meanwhile.
     if (!rec->active) {
@@ -421,6 +426,7 @@ void client_registry::evict_one() {
   if (victim != _records.end()) {
     _records.erase(victim);
     _dirty = true;
+    ++_saved_changes;
   }
 }
 
@@ -455,6 +461,7 @@ bool client_registry::set_username(const std::string &pid, const std::string &re
   rec->username = name;
   rec->renames.push_back(now_s);
   rec->dirty = _dirty = true;
+  ++_saved_changes;
   return true;
 }
 
@@ -645,8 +652,10 @@ bool client_registry::ban(const std::string &id, bool on) {
   record *rec = find_mut(id);
   if (!rec)
     return false;
-  if (rec->banned != on)
+  if (rec->banned != on) {
     rec->dirty = _dirty = true;
+    ++_saved_changes;
+  }
   rec->banned = on;
   return true;
 }
@@ -673,8 +682,10 @@ bool client_registry::rename(const std::string &id, const std::string &name, ref
     why = {"invalid", "the username " + clean + " is taken"};
     return false;
   }
-  if (clean != rec->username)
+  if (clean != rec->username) {
     rec->dirty = _dirty = true;
+    ++_saved_changes;
+  }
   rec->username = clean;
   return true;
 }
@@ -975,6 +986,7 @@ bool client_registry::name_engine(const std::string &key, const std::string &nic
   }
   rec->username = name;
   rec->dirty = _dirty = true;
+  ++_saved_changes;
   return true;
 }
 
@@ -1030,8 +1042,183 @@ bool client_registry::close_engine(const std::string &key, const std::string &wa
     rec->active = any;
     take_client(*rec);
     rec->dirty = rec->log_dirty = _dirty = true;
+    ++_saved_changes; // its last seen, as it left
   }
   _links.erase(l);
+  return true;
+}
+
+namespace {
+
+// A client id as client_id() makes one: "c" and 31 lowercase hex digits.
+bool saved_id(const std::string &id) {
+  if (id.size() != 32 || id[0] != 'c')
+    return false;
+  for (std::size_t i = 1; i < id.size(); ++i)
+    if (!std::isdigit(static_cast<unsigned char>(id[i])) && (id[i] < 'a' || id[i] > 'f'))
+      return false;
+  return true;
+}
+
+// A saved time: utc_iso's, so short and printable.
+bool saved_time(const std::string &t) {
+  if (t.empty() || t.size() > 40)
+    return false;
+  for (const char c : t)
+    if (static_cast<unsigned char>(c) <= 0x20 || c == 0x7f)
+      return false;
+  return true;
+}
+
+} // namespace
+
+std::string client_registry::saved() const {
+  std::string out = kSavedHeader;
+  out.push_back('\n');
+  for (const auto &[id, rec] : _records) {
+    out += id;
+    out.push_back('\t');
+    out += rec.first_seen;
+    out.push_back('\t');
+    out += rec.last_seen;
+    out.push_back('\t');
+    out.push_back(rec.banned ? '1' : '0');
+    out.push_back('\t');
+    out += rec.username;
+    out.push_back('\n');
+  }
+  return out;
+}
+
+std::size_t client_registry::restore(const std::string &text) {
+  std::istringstream in(text);
+  std::string line;
+  if (!std::getline(in, line))
+    return 0;
+  if (!line.empty() && line.back() == '\r')
+    line.pop_back();
+  if (line != kSavedHeader)
+    return 0;
+  std::vector<record> taken;
+  std::set<std::string> ids;
+  while (std::getline(in, line)) {
+    if (!line.empty() && line.back() == '\r')
+      line.pop_back();
+    std::string f[5];
+    std::size_t at = 0, i = 0;
+    for (; i < 4; ++i) {
+      const std::size_t tab = line.find('\t', at);
+      if (tab == std::string::npos)
+        break;
+      f[i] = line.substr(at, tab - at);
+      at = tab + 1;
+    }
+    if (i < 4)
+      continue;
+    f[4] = line.substr(at);
+    std::string name;
+    if (!saved_id(f[0]) || !saved_time(f[1]) || !saved_time(f[2]) || (f[3] != "0" && f[3] != "1") ||
+        !clean_username(f[4], name, kProgramUsernameMax) || name != f[4] || _records.count(f[0]) ||
+        !ids.insert(f[0]).second)
+      continue;
+    record rec;
+    rec.id = f[0];
+    rec.first_seen = f[1];
+    rec.last_seen = f[2];
+    rec.banned = f[3] == "1";
+    rec.username = std::move(name);
+    taken.push_back(std::move(rec));
+  }
+  // The latest seen last (utc_iso's times sort as text), and only as many as the cap leaves room
+  // for. Each gets a seen time before this run's clock starts (0), in that order, so eviction
+  // takes the restored ones, longest gone first, before any client this run has seen.
+  std::stable_sort(taken.begin(), taken.end(),
+                   [](const record &a, const record &b) { return a.last_seen < b.last_seen; });
+  const std::size_t room =
+      _opt.max_clients > _records.size() ? _opt.max_clients - _records.size() : 0;
+  const std::size_t skip = taken.size() > room ? taken.size() - room : 0;
+  std::size_t n = 0;
+  for (std::size_t k = skip; k < taken.size(); ++k) {
+    record &rec = taken[k];
+    rec.seen_s = -static_cast<double>(taken.size() - k);
+    rec.dirty = rec.log_dirty = true;
+    const std::string id = rec.id;
+    _records.emplace(id, std::move(rec));
+    ++n;
+  }
+  if (n) {
+    _dirty = true;
+    ++_saved_changes;
+  }
+  return n;
+}
+
+bool client_registry::write_file(const std::string &path, const std::string &text) {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  const fs::path target(path);
+  if (target.has_parent_path())
+    fs::create_directories(target.parent_path(), ec);
+  const fs::path tmp = fs::path(path + ".tmp");
+  {
+    std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+    if (!out)
+      return false;
+    // Owner-only before anything is written (POSIX; on Windows it only clears read-only).
+    fs::permissions(tmp, fs::perms::owner_read | fs::perms::owner_write, fs::perm_options::replace,
+                    ec);
+    out << text;
+    if (!out.flush()) {
+      out.close();
+      fs::remove(tmp, ec);
+      return false;
+    }
+  }
+  fs::rename(tmp, target, ec); // replaces PATH, on Windows too (MoveFileExW REPLACE_EXISTING)
+  if (ec) {
+    fs::remove(tmp, ec);
+    return false;
+  }
+  return true;
+}
+
+bool client_registry::salt_file(const std::string &path, std::string &salt, std::string &why) {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  if (path.empty()) {
+    why = "no path";
+    return false;
+  }
+  if (fs::exists(fs::path(path), ec)) {
+    std::ifstream in(fs::path(path), std::ios::binary);
+    std::string line;
+    if (!in || !std::getline(in, line)) {
+      why = "cannot read " + path;
+      return false;
+    }
+    while (!line.empty() && std::isspace(static_cast<unsigned char>(line.back())))
+      line.pop_back();
+    std::size_t b = 0;
+    while (b < line.size() && std::isspace(static_cast<unsigned char>(line[b])))
+      ++b;
+    line.erase(0, b);
+    // At least 16 bytes' worth of hex: a salt this function made has 32.
+    bool hex = line.size() >= 32;
+    for (const char c : line)
+      hex = hex && std::isxdigit(static_cast<unsigned char>(c));
+    if (!hex) {
+      why = path + " has no salt in its first line (32 or more hex digits)";
+      return false;
+    }
+    salt = line;
+    return true;
+  }
+  const std::string made = random_salt();
+  if (!write_file(path, made + "\n")) {
+    why = "cannot write " + path;
+    return false;
+  }
+  salt = made;
   return true;
 }
 

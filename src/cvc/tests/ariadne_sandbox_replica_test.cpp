@@ -57,7 +57,10 @@
 #include <cvc/ariadne/sandbox_process.h>
 #include <cvc/ariadne/sandbox_readers.h>
 #include <cvc/ariadne/sandbox_replica.h>
+#include <cvc/ariadne/scene_world.h> // kPhysicsInputs, kSceneWorldInputs
 #include <cvc/ariadne/tvision_backend.h>
+#include <cvc/ariadne/world_spawns.h>   // kSpawnInputs
+#include <cvc/ariadne/world_vehicles.h> // kVehicleInputs, kEntityInputs
 #include <cvc/core/app.h>
 #include <cvc/core/notify.h>
 #include <cvc/core/process.h>
@@ -78,7 +81,10 @@
 #include <map>
 #include <optional>
 #include <set>
+#include <span>
+#include <sstream>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -319,6 +325,13 @@ TEST_F(Replicated, AShellOwnedKeyIsRefusedAndAnsweredWithItsValue) {
   ASSERT_TRUE(child_sends(*p, from_child("apps.x.viewers.main.camera.position", "1 2 3")));
   ASSERT_TRUE(until([&] { return refused("a key its world owns (physics)") == 1; })) << refusals();
   ASSERT_TRUE(until([&] { return val(app, "apps.x.viewers.main.camera.position") == "1 2 3"; }));
+  // ... but for its inputs (SH17d-8b): a fleet's rally point is the document's, as in process; a
+  // fleet's count, which the world writes, is the world's.
+  ASSERT_TRUE(child_sends(*p, from_child("apps.x.vehicles.fleets.swarm.rally.0.x", "5")));
+  ASSERT_TRUE(until([&] { return val(app, "apps.x.vehicles.fleets.swarm.rally.0.x") == "5"; }));
+  ASSERT_TRUE(child_sends(*p, from_child("apps.x.vehicles.fleets.swarm.count", "9")));
+  ASSERT_TRUE(until([&] { return refused("a key its world owns (vehicles)") == 1; })) << refusals();
+  EXPECT_EQ(val(app, "apps.x.vehicles.fleets.swarm.count"), "");
 }
 
 TEST_F(Replicated, ADelegationIsRefused) {
@@ -694,6 +707,158 @@ TEST_F(Replicated, ALinkTheChildMakesOfItsOwnIsRefused) {
   EXPECT_EQ(tree().findDescendant("apps.x.inner.count")->linkTarget(), "apps.x.counter");
 }
 
+// SH17d-9 a dataset bound under the mount (its entry a read-only link to its store node, outside
+// the mount, as DataStore::bind links one) has its status, error and progress in the child, under
+// its entry, as the store has them, and they follow the store's changes, the store node's too. They
+// are the shell's: a write to one or below one, or a delete that takes one, is refused and
+// answered with the store's. Nothing else of the store crosses (but its outputs, by reference:
+// SH17d-10, below), and a dataset no longer bound goes.
+TEST_F(Replicated, ADatasetsStatusIsReadInTheChildAndWrittenByTheShellAlone) {
+  tree()("data.k1.status").value("loading");
+  tree()("data.k1.progress").value(0.25);
+  tree()("data.k1.uri").value("v.rawiv");
+  tree()("data.k1.volume").value("an output");
+  tree()("data.k2.status").value("error");
+  tree()("data.k2.error").value("no such file");
+  plant("apps.x.data.vol", "data.k1", false);
+  r = std::make_unique<ca::SandboxReplica>(app, p, root);
+  r->set_datasets({{"apps.x.data.vol", "data.k1"}});
+  ASSERT_TRUE(r->open());
+  step();
+  EXPECT_EQ(child_read("apps.x.data.vol.status"), "loading") << "at open";
+  EXPECT_EQ(child_read("apps.x.data.vol.progress"), val(app, "data.k1.progress"));
+  EXPECT_EQ(child("apps.x.data.vol.error"), "<none>") << "the store has none yet";
+  EXPECT_EQ(child("apps.x.data.vol.uri"), "<none>") << "nothing else of the store";
+  EXPECT_EQ(child("apps.x.data.vol.volume"), "<none>") << "nor a key with no output on it";
+  // The store's changes follow: loading, then ready.
+  tree()("data.k1.progress").value(1.0);
+  tree()("data.k1.error").value("");
+  tree()("data.k1.status").value("ready");
+  ASSERT_TRUE(until([&] { return child_read("apps.x.data.vol.status") == "ready"; }));
+  EXPECT_EQ(child_read("apps.x.data.vol.progress"), val(app, "data.k1.progress"));
+  EXPECT_EQ(child("apps.x.data.vol.error"), "");
+  // The child's writes to them are refused, and answered with the store's.
+  ASSERT_TRUE(child_write(*p, "apps.x.data.vol.status", "forged"));
+  ASSERT_TRUE(until([&] { return refused("a key the shell owns (its dataset's status)") == 1; }))
+      << refusals();
+  ASSERT_TRUE(until([&] { return child("apps.x.data.vol.status") == "ready"; })) << "answered";
+  ASSERT_TRUE(child_write(*p, "apps.x.data.vol.error.x", "1"));
+  ASSERT_TRUE(until([&] { return refused("a key the shell owns (its dataset's error)") == 1; }))
+      << refusals();
+  ASSERT_TRUE(until([&] { return child("apps.x.data.vol.error.x") == "<none>"; })) << "answered";
+  ASSERT_TRUE(
+      child_sends(*p, from_child("apps.x.data", "", cvc::state_mutation_op::delete_subtree)));
+  ASSERT_TRUE(until([&] {
+    return refused("a delete that takes its dataset's status with it") == 1;
+  })) << refusals();
+  EXPECT_EQ(val(app, "data.k1.status"), "ready");
+  EXPECT_EQ(r->stats().applied, 0u) << "nothing of it reached the shell's tree";
+  EXPECT_TRUE(tree().findDescendant("apps.x.data.vol")->childNames().empty());
+  // Its entry bound again, to another store node: that one's.
+  plant("apps.x.data.vol", "data.k2", false);
+  r->set_datasets({{"apps.x.data.vol", "data.k2"}});
+  ASSERT_TRUE(until([&] { return child_read("apps.x.data.vol.status") == "error"; }));
+  EXPECT_EQ(child_read("apps.x.data.vol.error"), "no such file");
+  EXPECT_EQ(child("apps.x.data.vol.progress"), "<none>") << "data.k2 has none";
+  // No longer bound: they go from the child.
+  tree()("apps.x.data.vol").clearLink();
+  r->set_datasets({});
+  ASSERT_TRUE(until([&] { return child("apps.x.data.vol.status") == "<none>"; }));
+  EXPECT_EQ(child("apps.x.data.vol.error"), "<none>");
+  ASSERT_TRUE(child_write(*p, "apps.x.data.vol.status", "its own"));
+  ASSERT_TRUE(until([&] { return val(app, "apps.x.data.vol.status") == "its own"; }))
+      << "an entry that is no dataset is the document's, as before" << refusals();
+}
+
+// SH17d-10 each output of a dataset that a program reads as a data object is in the child by
+// reference: its node, with the store's value, and on its data() the id the shell gave it, which
+// the shell reads back (output, SandboxOutputLookup) as the store's payload as it is now. A new
+// payload keeps its id, and one bound again elsewhere gets a new one: the old one names nothing.
+// Bytes or a value is no such output, nor is a key of the store's own. The dataset's rev is the
+// store's too. A write to either is refused and answered, and an output the store no longer has
+// goes from the child.
+TEST_F(Replicated, ADatasetsOutputsAreInTheChildByReference) {
+  using held = std::shared_ptr<const std::string>;
+  const held first = std::make_shared<const std::string>("first");
+  const held second = std::make_shared<const std::string>("second");
+  tree()("data.k1.status").value("ready");
+  tree()("data.k1.rev").value(1);
+  tree()("data.k1.volume").value("volume").data(boost::any(first));
+  tree()("data.k1.bytes").data(boost::any(std::string("its bytes")));
+  tree()("data.k1.copy").data(boost::any(std::string("bytes")));
+  tree()("data.k1.list").data(boost::any(se::value_t(std::string("a value"))));
+  plant("apps.x.data.vol", "data.k1", false);
+  r = std::make_unique<ca::SandboxReplica>(app, p, root);
+  r->set_datasets({{"apps.x.data.vol", "data.k1"}});
+  ASSERT_TRUE(r->open());
+  step();
+  // The reference the shell sends for `path` (0: none).
+  const auto ref = [&](const std::string &path) -> std::uint64_t {
+    for (const cvc::state_transport::snapshot_entry &e : r->snapshot())
+      if (e.path == path && e.data_type_name == ca::kSandboxDataOutputType) {
+        cvc::state_codec_registry codecs;
+        ca::register_sandbox_codecs(codecs);
+        return boost::any_cast<ca::SandboxDataOutput>(
+                   codecs.decode(e.data_type_name, e.data_payload.inline_bytes))
+            .id;
+      }
+    return 0;
+  };
+  EXPECT_EQ(child("apps.x.data.vol.volume"), "volume") << "at open";
+  EXPECT_EQ(child_read("apps.x.data.vol.rev"), "1") << "and its rev";
+  const std::uint64_t id = ref("apps.x.data.vol.volume");
+  ASSERT_NE(id, 0u);
+  ca::SandboxOutputLookup lookup(*r);
+  const se::data_object_ptr got = lookup.get(id);
+  ASSERT_TRUE(got);
+  EXPECT_EQ(boost::any_cast<held>(got->payload), first) << "the store's payload, not a copy";
+  EXPECT_EQ(lookup.get(id + 100), nullptr);
+  EXPECT_THROW(lookup.put(got), std::invalid_argument) << "nothing crosses back as one";
+  EXPECT_EQ(child("apps.x.data.vol.bytes"), "<none>") << "a key of the store's own";
+  EXPECT_EQ(child("apps.x.data.vol.copy"), "<none>") << "bytes are no output by reference";
+  EXPECT_EQ(child("apps.x.data.vol.list"), "<none>") << "nor is a value";
+  // A new payload keeps its reference, and the store's is read as it is.
+  tree()("data.k1.volume").data(boost::any(second));
+  step();
+  EXPECT_EQ(ref("apps.x.data.vol.volume"), id);
+  EXPECT_EQ(boost::any_cast<held>(lookup.get(id)->payload), second);
+  // A new output follows, with a reference of its own.
+  tree()("data.k1.original").value("original").data(boost::any(first));
+  ASSERT_TRUE(until([&] { return child("apps.x.data.vol.original") == "original"; }));
+  const std::uint64_t original = ref("apps.x.data.vol.original");
+  EXPECT_NE(original, 0u);
+  EXPECT_NE(original, id);
+  // The child's write to one, or to its rev, is refused and answered with the store's.
+  ASSERT_TRUE(child_write(*p, "apps.x.data.vol.original", "forged"));
+  ASSERT_TRUE(until([&] {
+    return refused("a key the shell owns (its dataset's output original)") == 1;
+  })) << refusals();
+  ASSERT_TRUE(until([&] { return child("apps.x.data.vol.original") == "original"; })) << "answered";
+  ASSERT_TRUE(child_write(*p, "apps.x.data.vol.rev", "99"));
+  ASSERT_TRUE(until([&] { return refused("a key the shell owns (its dataset's rev)") == 1; }))
+      << refusals();
+  ASSERT_TRUE(until([&] { return child("apps.x.data.vol.rev") == "1"; })) << "answered";
+  EXPECT_EQ(val(app, "data.k1.original"), "original");
+  EXPECT_EQ(val(app, "data.k1.rev"), "1");
+  EXPECT_EQ(r->stats().applied, 0u) << "nothing of it reached the shell's tree";
+  // One the store no longer has goes from the child, and its reference names nothing.
+  ASSERT_TRUE(tree()("data.k1").removeChild("original"));
+  ASSERT_TRUE(until([&] { return child("apps.x.data.vol.original") == "<none>"; }));
+  EXPECT_EQ(lookup.get(original), nullptr);
+  // Its entry bound again, to another store node: that one's outputs, by new references.
+  tree()("data.k2.status").value("ready");
+  tree()("data.k2.volume").value("volume").data(boost::any(second));
+  plant("apps.x.data.vol", "data.k2", false);
+  r->set_datasets({{"apps.x.data.vol", "data.k2"}});
+  ASSERT_TRUE(until([&] {
+    const std::uint64_t now = ref("apps.x.data.vol.volume");
+    return now != 0 && now != id;
+  }));
+  EXPECT_EQ(lookup.get(id), nullptr) << "the old reference names nothing";
+  EXPECT_EQ(boost::any_cast<held>(lookup.get(ref("apps.x.data.vol.volume"))->payload), second);
+  EXPECT_EQ(child("apps.x.data.vol.rev"), "<none>") << "data.k2 has none";
+}
+
 // 5.4 the child's side alone: what a links message makes, outside its shard's journal; a message
 // naming anything outside its mount changes nothing.
 TEST(SandboxLinks, TheChildMakesThemOutsideItsJournalAndOnlyInsideItsMount) {
@@ -787,6 +952,225 @@ TEST(MountWriteGateLinks, AWriteIsJudgedWhereItLands) {
             "a delete that takes a link to outside its mount (apps.x.box.inner.deep)");
   EXPECT_EQ(check("apps.x.in.count", cvc::state_mutation_op::touch),
             "a touch on a link (apps.x.in.count)");
+}
+
+// SH17d-9 a dataset's status, error and progress (SH17d-10 and rev, and the outputs it was told
+// of) are its store's: no write at or below one, judged on the pipe alone (refusal) and again
+// against the tree (check_apply: a dataset bound since the write was admitted counts), and no reset
+// or delete that takes one. Its entry's other keys are judged as before (a read-only link's own
+// value and children), as is a dataset it was not told of.
+TEST(MountWriteGateDatasets, ItsStatusErrorAndProgressAreItsStores) {
+  cvc::app app;
+  cvc::state &tree = cvc::state::instance(app);
+  tree("data.k1.status").value("ready");
+  tree("apps.x.data.vol").linkTo("data.k1", cvc::state::link_mode::transparent);
+  ca::MountWriteGate gate("apps.x");
+  gate.set_datasets({"apps.x.data.vol"});
+  const auto m = [](const std::string &path,
+                    cvc::state_mutation_op op = cvc::state_mutation_op::set_value) {
+    cvc::state_mutation out;
+    out.path = path;
+    out.op = op;
+    out.string_value = "v";
+    return out;
+  };
+  EXPECT_EQ(gate.refusal(m("apps.x.data.vol.status")),
+            "a key the shell owns (its dataset's status)");
+  EXPECT_EQ(gate.refusal(m("apps.x.data.vol.error")), "a key the shell owns (its dataset's error)");
+  EXPECT_EQ(gate.refusal(m("apps.x.data.vol.progress.x")),
+            "a key the shell owns (its dataset's progress)");
+  EXPECT_EQ(gate.refusal(m("apps.x.data.vol.status", cvc::state_mutation_op::delete_subtree)),
+            "a key the shell owns (its dataset's status)");
+  EXPECT_EQ(gate.refusal(m("apps.x.data", cvc::state_mutation_op::delete_subtree)),
+            "a delete that takes its dataset's status with it");
+  EXPECT_EQ(gate.refusal(m("apps.x.data.vol", cvc::state_mutation_op::reset_node)),
+            "a reset that takes its dataset's status with it");
+  EXPECT_EQ(gate.refusal(m("apps.x.data.vol.rev")), "a key the shell owns (its dataset's rev)");
+  EXPECT_EQ(gate.refusal(m("apps.x.data.vol.uri")), "") << "its other keys, as before";
+  EXPECT_EQ(gate.refusal(m("apps.x.data.vol.volume")), "") << "an output it was not told of";
+  EXPECT_EQ(gate.refusal(m("apps.x.data.vol")), "") << "its entry's own value, as before";
+  EXPECT_EQ(gate.refusal(m("apps.x.data.vol2.status")), "") << "a dataset it was not told of";
+  EXPECT_EQ(gate.check_apply(app, m("apps.x.data.vol.status")),
+            "a key the shell owns (its dataset's status)");
+  EXPECT_EQ(gate.check_apply(app, m("apps.x.data.vol.uri")), "");
+  gate.set_datasets({});
+  EXPECT_EQ(gate.refusal(m("apps.x.data.vol.status")), "");
+  // SH17d-10 an output it holds by reference.
+  gate.set_dataset_outputs({"apps.x.data.vol.volume"});
+  EXPECT_EQ(gate.refusal(m("apps.x.data.vol.volume")),
+            "a key the shell owns (its dataset's output volume)");
+  EXPECT_EQ(gate.refusal(m("apps.x.data.vol.volume.x")),
+            "a key the shell owns (its dataset's output volume)");
+  EXPECT_EQ(gate.refusal(m("apps.x.data", cvc::state_mutation_op::delete_subtree)),
+            "a delete that takes its dataset's output volume with it");
+  EXPECT_EQ(gate.check_apply(app, m("apps.x.data.vol.volume")),
+            "a key the shell owns (its dataset's output volume)");
+  EXPECT_EQ(gate.refusal(m("apps.x.data.vol.original")), "");
+  gate.set_dataset_outputs({});
+  EXPECT_EQ(gate.refusal(m("apps.x.data.vol.volume")), "");
+  EXPECT_EQ(gate.check_apply(app, m("apps.x.data.vol.status")), "")
+      << "a read-only link's own child";
+}
+
+// SH17d-8 (coordinator 2026-12-19, Joe can say no) a value on its own window's open, or on its own
+// tab set's tab, is its document's, as in process; every other key under tree stays the shell's:
+// a window its document does not give (another application's, the shell's), another leaf of its
+// own window's, and anything but a value. A row's {placeholder} stands for one or more characters.
+TEST(MountWriteGateWindows, ItsOwnWindowsOpenAndTabPassAndNothingElseUnderTree) {
+  ca::MountWriteGate gate("apps.x");
+  const auto refusal = [&](const std::string &path,
+                           cvc::state_mutation_op op = cvc::state_mutation_op::set_value) {
+    cvc::state_mutation m;
+    m.path = path;
+    m.op = op;
+    if (op == cvc::state_mutation_op::set_value)
+      m.string_value = "0";
+    return gate.refusal(m);
+  };
+  const std::string shell = "a key the shell owns (tree)";
+  EXPECT_EQ(refusal("apps.x.tree.main.open"), shell) << "none are its own until the shell says";
+  gate.set_own_windows({"main", "Tool box", "cam_{i}"}, {"pages", "tabs:View", "{id}_switch"});
+  for (const char *own :
+       {"apps.x.tree.main.open", "apps.x.tree.Tool box.open", "apps.x.tree.cam_3.open",
+        "apps.x.tree.cam_12.open", "apps.x.tree.pages.tab", "apps.x.tree.tabs:View.tab",
+        "apps.x.tree.grid_switch.tab"})
+    EXPECT_EQ(refusal(own), "") << own;
+  for (const char *other :
+       {"apps.x.tree.other.open", "apps.x.tree.ariadne_budget.open", "apps.x.tree.cam_.open",
+        "apps.x.tree.xcam_3.open", "apps.x.tree._switch.tab", "apps.x.tree.main.tab",
+        "apps.x.tree.pages.open", "apps.x.tree.main.raise", "apps.x.tree.main.open.x",
+        "apps.x.tree.main", "apps.x.tree"})
+    EXPECT_EQ(refusal(other), shell) << other;
+  for (const auto op : {cvc::state_mutation_op::touch, cvc::state_mutation_op::reset_node,
+                        cvc::state_mutation_op::delete_subtree})
+    EXPECT_EQ(refusal("apps.x.tree.main.open", op), shell) << "a value only";
+  EXPECT_EQ(refusal("apps.x.ariadne.focus"), "a key the shell owns (ariadne)");
+  gate.set_own_windows({}, {});
+  EXPECT_EQ(refusal("apps.x.tree.main.open"), shell) << "taken back with the tree it came from";
+}
+
+// SH17d-11 a value on one of the action caps a document asks for itself is its own, as in process
+// (ARIADNE_SPEC.md 7.5: the shell holds it to what it allows); every other key under ariadne stays
+// the shell's, and so do another mount's caps, the root's and the shell's own leaves for it.
+TEST(MountWriteGateCaps, ItsOwnActionCapsPassAndNothingElseUnderAriadne) {
+  const ca::MountWriteGate gate("apps.x");
+  const auto refusal = [&](const std::string &path,
+                           cvc::state_mutation_op op = cvc::state_mutation_op::set_value) {
+    cvc::state_mutation m;
+    m.path = path;
+    m.op = op;
+    if (op == cvc::state_mutation_op::set_value)
+      m.string_value = "0";
+    return gate.refusal(m);
+  };
+  const std::string shell = "a key the shell owns (ariadne)", outside = "a write outside its mount";
+  for (const char *cap : {"action_max_steps", "action_max_time", "action_max_memory"}) {
+    const std::string own = std::string("apps.x.ariadne.limits.") + cap;
+    EXPECT_EQ(refusal(own), "") << own;
+    EXPECT_EQ(refusal(own + ".x"), shell) << "nothing below it";
+    for (const auto op :
+         {cvc::state_mutation_op::touch, cvc::state_mutation_op::set_data,
+          cvc::state_mutation_op::reset_node, cvc::state_mutation_op::delete_subtree})
+      EXPECT_NE(refusal(own, op), "") << own << ": a value only";
+    for (const std::string &other :
+         {std::string("apps.y.ariadne.limits."), std::string("apps.xy.ariadne.limits."),
+          std::string("ariadne.limits."), std::string("shell.apps.x.limits."),
+          std::string("shell.apps.x.limits.own_max.")})
+      EXPECT_EQ(refusal(other + cap), outside) << other << cap;
+  }
+  for (const char *other :
+       {"apps.x.ariadne", "apps.x.ariadne.limits", "apps.x.ariadne.action_max_steps",
+        "apps.x.ariadne.limits.own_max.action_max_steps", "apps.x.ariadne.limits.action_max_step",
+        "apps.x.ariadne.limits.resident_max_step_time", "apps.x.ariadne.limits.wasm_max_memory",
+        "apps.x.ariadne.exec.lock_timeout", "apps.x.ariadne.permissions.app",
+        "apps.x.ariadne.focus"})
+    EXPECT_EQ(refusal(other), shell) << other;
+  EXPECT_EQ(refusal("apps.x.ariadne.limits", cvc::state_mutation_op::delete_subtree), shell);
+}
+
+// SH17d-8b (coordinator 2026-12-19, Joe can say no) while its world runs, a value on one of a world
+// subsystem's inputs (world_inputs.h) is the document's, as in process. The subsystem's other keys
+// (its outputs, and keys no reader reads) are its world's, and so is anything but a value.
+TEST(MountWriteGateWorld, WhileItRunsItsInputsPassAndTheRestIsItsWorlds) {
+  ca::MountWriteGate gate("apps.x");
+  const auto refusal = [&](const std::string &path,
+                           cvc::state_mutation_op op = cvc::state_mutation_op::set_value) {
+    cvc::state_mutation m;
+    m.path = path;
+    m.op = op;
+    if (op == cvc::state_mutation_op::set_value)
+      m.string_value = "1";
+    return gate.refusal(m);
+  };
+  EXPECT_EQ(refusal("apps.x.vehicles.fleets.swarm.count"), "") << "no world runs: the document's";
+  gate.set_world_running(true);
+  for (const char *in :
+       {"apps.x.vehicles.fleets.swarm.rally.0.x", "apps.x.vehicles.fleets.swarm.rally.12.y",
+        "apps.x.vehicles.fleets.swarm.restart.request", "apps.x.vehicles.fleets.b.size",
+        "apps.x.vehicles.spawn.request", "apps.x.vehicles.selected",
+        "apps.x.entities.7.intent.steer", "apps.x.entities.car.pose.matrix",
+        "apps.x.entities.poses", "apps.x.spawns.pick.seq", "apps.x.spawns.accept.request",
+        "apps.x.physics.enabled", "apps.x.physics.bodies.lift.pose.x",
+        "apps.x.physics.bodies.lift.pose.matrix", "apps.x.scene.world.source"})
+    EXPECT_EQ(refusal(in), "") << in;
+  const std::pair<const char *, const char *> owned[] = {
+      {"apps.x.vehicles.fleets.swarm.count", "vehicles"}, // the world writes it
+      {"apps.x.vehicles.status", "vehicles"},
+      {"apps.x.vehicles.unread", "vehicles"}, // no reader reads it
+      {"apps.x.vehicles.fleets.swarm.rally.0", "vehicles"},
+      {"apps.x.vehicles.fleets.swarm.rally.0.x.y", "vehicles"},
+      {"apps.x.vehicles", "vehicles"},
+      {"apps.x.entities.7.x", "entities"},
+      {"apps.x.entities.7", "entities"},
+      {"apps.x.spawns.points.0.x", "spawns"},
+      {"apps.x.physics.gravity", "physics"},
+      {"apps.x.physics.stats.hash", "physics"},
+      {"apps.x.physics.bodies.lift.pose", "physics"},
+      {"apps.x.physics.bodies.lift.velocity", "physics"},
+      {"apps.x.scene.world.rev", "scene.world"},
+      {"apps.x.scene.world", "scene.world"},
+  };
+  for (const auto &[path, owner] : owned)
+    EXPECT_EQ(refusal(path), "a key its world owns (" + std::string(owner) + ")") << path;
+  for (const auto op : {cvc::state_mutation_op::touch, cvc::state_mutation_op::reset_node,
+                        cvc::state_mutation_op::delete_subtree})
+    EXPECT_EQ(refusal("apps.x.vehicles.fleets.swarm.rally.0.x", op),
+              "a key its world owns (vehicles)")
+        << "a value only";
+  EXPECT_EQ(refusal("apps.x.scene", cvc::state_mutation_op::delete_subtree),
+            "a key its world owns (scene.world)");
+  EXPECT_EQ(refusal("apps.x.scene.camera"), "") << "the rest of scene is the document's";
+}
+
+// SH17d-8b each world subsystem's list and its reader stay in step. The reader names each input
+// it reads from its list at compile time (world_inputs.h: one its list lacks does not compile);
+// here, each listed input is still named by its reader, so none is listed that nothing reads.
+TEST(WorldInputs, EachListedInputIsNamedByItsReader) {
+  const fs::path src = fs::path(__FILE__).parent_path().parent_path() / "ariadne";
+  if (!fs::exists(src / "world_vehicles.cpp"))
+    GTEST_SKIP() << "the readers' sources are not at " << src.string();
+  struct Reader {
+    std::span<const std::string_view> inputs;
+    const char *file, *name;
+  };
+  const Reader readers[] = {{ca::kVehicleInputs, "world_vehicles.cpp", "vehicle_input"},
+                            {ca::kEntityInputs, "world_vehicles.cpp", "entity_input"},
+                            {ca::kSpawnInputs, "world_spawns.cpp", "spawn_input"},
+                            {ca::kPhysicsInputs, "scene_world.cpp", "physics_input"},
+                            {ca::kSceneWorldInputs, "scene_world.cpp", "scene_world_input"}};
+  for (const Reader &r : readers) {
+    std::ifstream in(src / r.file, std::ios::binary);
+    std::stringstream text;
+    text << in.rdbuf();
+    const std::string body = text.str();
+    ASSERT_FALSE(body.empty()) << r.file;
+    std::set<std::string_view> seen;
+    for (const std::string_view input : r.inputs) {
+      EXPECT_TRUE(seen.insert(input).second) << r.name << ": " << input << " is listed twice";
+      const std::string named = std::string(r.name) + "(\"" + std::string(input) + "\")";
+      EXPECT_NE(body.find(named), std::string::npos) << r.file << " never reads " << named;
+    }
+  }
 }
 
 // ── Through the shell: a Runtime with the shell's own document and an application in a process ──
@@ -1317,6 +1701,149 @@ TEST_F(Shell, ItsDataIsDecodedInItsProcessAndCountsAgainstItsMemory) {
   EXPECT_EQ(val(app, node + ".error"), "its sandbox process is not running");
 }
 
+// SH17d-9 a document in its own process reads its data's status, error and progress as it would in
+// the shell's process: an on_tick that waits for its data to be ready before it starts (as
+// tight_cocone_lab's and volume_filters' do) starts, and one whose data failed reads why. A write
+// to them from its process is refused and answered, and the store's are unchanged.
+TEST_F(Shell, ADocumentThatWaitsForItsDataStartsInItsOwnProcess) {
+  start();
+  const std::string waits = R"(meta: { name: Boxed, min_libcvc: "0.0.0" }
+state: { started: "0", failed: "" }
+data:
+  vol: { uri: v.rawiv }
+  gone: { uri: missing.rawiv }
+on_tick: |
+  (if (and (= (state-get "data.vol.status") "ready") (!= (state-get "started") "1"))
+      (state-set "started" "1")
+      #f)
+  (if (= (state-get "data.gone.status") "error")
+      (state-set "failed" (state-get "data.gone.error"))
+      #f)
+root:
+  - window: Boxed
+    id: main
+    children:
+      - text: "started"
+        bind: started
+)";
+  const fs::path doc = write_doc(dir, "apps/boxed.ari", waits);
+  cvc::volume vol(app, cvc::dimension(8, 8, 8), cvc::Float);
+  vol.write((dir / "apps" / "v.rawiv").generic_string());
+  cvc::state::instance(app)("ui.shell.apps.boxed.uri").value(doc.generic_string());
+  ASSERT_TRUE(pump_until([&] { return status() == "open" && rt().sandbox_replica(sub); }))
+      << status() << ": " << error();
+  const auto p = process();
+  ASSERT_TRUE(p && p->state() == ca::SandboxState::running);
+  const std::string vol_node = cvc::state::instance(app)(sub + ".data.vol").linkTarget();
+  const std::string gone_node = cvc::state::instance(app)(sub + ".data.gone").linkTarget();
+  ASSERT_FALSE(vol_node.empty());
+  ASSERT_FALSE(gone_node.empty());
+  EXPECT_TRUE(pump_until([&] { return val(app, sub + ".started") == "1"; }))
+      << "its data is " << val(app, vol_node + ".status") << ": " << val(app, vol_node + ".error");
+  ASSERT_EQ(val(app, gone_node + ".status"), "error");
+  EXPECT_TRUE(pump_until([&] {
+    return val(app, sub + ".failed") == val(app, gone_node + ".error");
+  })) << val(app, sub + ".failed");
+  EXPECT_FALSE(val(app, sub + ".failed").empty());
+  // From its process, a write to one is refused and answered; the store's is unchanged.
+  ASSERT_TRUE(child_write(*p, sub + ".data.vol.status", "forged"));
+  const auto refused = [&] {
+    const ca::SandboxReplicaStats s = rt().sandbox_replica(sub)->stats();
+    const auto it = s.refused_by.find("a key the shell owns (its dataset's status)");
+    return it == s.refused_by.end() ? 0u : static_cast<unsigned>(it->second);
+  };
+  ASSERT_TRUE(pump_until([&] { return refused() == 1; }));
+  EXPECT_TRUE(pump_until([&] {
+    const auto t = child_tree(*p);
+    return t && t->count(sub + ".data.vol.status") && t->at(sub + ".data.vol.status") == "ready";
+  })) << "answered with the store's";
+  EXPECT_EQ(val(app, vol_node + ".status"), "ready");
+}
+
+// SH17d-10 a document in its own process puts one of its data's outputs again under another name
+// and waits for that one before it starts, as volume_filters' on_tick does (data-put of
+// data.ct.volume as original). No output crosses (a call's arguments are at most 64 KiB of CBOR):
+// its process reads a reference to each one (state-data-get), which crosses back by name, and the
+// shell puts the store's own payload. The dataset's rev is read there too, and a write to an
+// output from its process is refused and answered.
+TEST_F(Shell, ADocumentPutsItsDataAgainUnderAnotherNameInItsOwnProcess) {
+  start();
+  const std::string puts = R"(meta: { name: Boxed, min_libcvc: "0.0.0" }
+state: { started: "0", rev: "" }
+data:
+  vol: { uri: v.rawiv }
+on_tick: |
+  (if (and (= (state-get "data.vol.status") "ready") (is-null (state-data-get "data.vol.original")))
+      (data-put "vol" "original" (state-data-get "data.vol.volume"))
+      #f)
+  (if (and (!= (state-get "started") "1") (not (is-null (state-data-get "data.vol.original"))))
+      (begin (state-set "started" "1")
+             (state-set "rev" (state-get "data.vol.rev")))
+      #f)
+root:
+  - window: Boxed
+    id: main
+    children:
+      - text: "started"
+        bind: started
+)";
+  const fs::path doc = write_doc(dir, "apps/boxed.ari", puts);
+  cvc::volume vol(app, cvc::dimension(8, 8, 8), cvc::Float);
+  vol.write((dir / "apps" / "v.rawiv").generic_string());
+  // A file's document is sandboxed (its principal is its file's, in process too): data-put is a
+  // verb it calls only when the shell's entry grants it (SH12).
+  cvc::state::instance(app)("ui.shell.apps.boxed.verbs").value("data-put");
+  cvc::state::instance(app)("ui.shell.apps.boxed.uri").value(doc.generic_string());
+  ASSERT_TRUE(pump_until([&] { return status() == "open" && rt().sandbox_replica(sub); }))
+      << status() << ": " << error();
+  const auto p = process();
+  ASSERT_TRUE(p && p->state() == ca::SandboxState::running);
+  const std::string vol_node = cvc::state::instance(app)(sub + ".data.vol").linkTarget();
+  ASSERT_FALSE(vol_node.empty());
+  EXPECT_TRUE(pump_until([&] { return val(app, sub + ".started") == "1"; }))
+      << "its data is " << val(app, vol_node + ".status") << "; " << [&] {
+           std::string all;
+           for (const cvc::notification_entry &e : cvc::notifications(app))
+             all += e.text + "; ";
+           return all;
+         }();
+  // The store holds what it put: the decoder's own volume, by the same pointer.
+  cvc::state &tree = cvc::state::instance(app);
+  using held = std::shared_ptr<const cvc::volume>;
+  cvc::state *const original = tree.findDescendant(vol_node + ".original");
+  ASSERT_NE(original, nullptr) << "no output 'original' in the store";
+  const boost::any put = original->data(), decoded = tree(vol_node + ".volume").data();
+  const held *a = boost::any_cast<held>(&put), *b = boost::any_cast<held>(&decoded);
+  ASSERT_TRUE(a && b && *a);
+  EXPECT_EQ(a->get(), b->get());
+  EXPECT_EQ(original->value(), "original");
+  // Its process read the dataset's rev, and holds each output by its name, as the store has them.
+  EXPECT_FALSE(val(app, sub + ".rev").empty());
+  EXPECT_TRUE(pump_until([&] {
+    const auto t = child_tree(*p);
+    return t && t->count(sub + ".data.vol.rev") &&
+           t->at(sub + ".data.vol.rev") == val(app, vol_node + ".rev") &&
+           t->count(sub + ".data.vol.original") &&
+           t->at(sub + ".data.vol.original") == "original" && t->count(sub + ".data.vol.volume");
+  })) << "rev "
+      << val(app, vol_node + ".rev");
+  // From its process, a write to an output is refused and answered; the store's is unchanged.
+  ASSERT_TRUE(child_write(*p, sub + ".data.vol.original", "forged"));
+  const auto refused = [&] {
+    const ca::SandboxReplicaStats s = rt().sandbox_replica(sub)->stats();
+    const auto it = s.refused_by.find("a key the shell owns (its dataset's output original)");
+    return it == s.refused_by.end() ? 0u : static_cast<unsigned>(it->second);
+  };
+  ASSERT_TRUE(pump_until([&] { return refused() == 1; }));
+  EXPECT_TRUE(pump_until([&] {
+    const auto t = child_tree(*p);
+    return t && t->count(sub + ".data.vol.original") &&
+           t->at(sub + ".data.vol.original") == "original";
+  })) << "answered with the store's";
+  EXPECT_EQ(tree(vol_node + ".original").value(), "original");
+  EXPECT_EQ(boost::any_cast<held>(tree(vol_node + ".original").data()).get(), b->get());
+}
+
 // SH17d-4a a picture its widget shows is decoded in its process, fitted and drawn in the shell, and
 // what the shell keeps of it counts against its memory.
 TEST_F(Shell, ItsPicturesAreDecodedInItsProcessAndCountAgainstItsMemory) {
@@ -1364,7 +1891,7 @@ TEST_F(Shell, ItsPicturesAreDecodedInItsProcessAndCountAgainstItsMemory) {
 TEST_F(Shell, ItsVideosAreDecodedInItsProcess) {
   namespace am = cvc::ariadne::media;
   be.pictures = true;
-  am::set_play_policy(app, am::PlayPolicy::Always); // over SSH too: nothing plays sound here
+  am::set_play_policy(app, am::PlayPolicy::Allow); // over SSH too: nothing plays sound here
   std::vector<std::string> made; // each player's scope, and what its feed's open said
   am::register_player_factory(app, [&made](const am::PlayerSource &src) {
     std::string said = "no route";

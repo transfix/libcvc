@@ -44,6 +44,7 @@
 #include <cvc/ariadne/conference/room_entities.h>   // the server document's vehicles, sent
 #include <cvc/ariadne/conference/room_intrinsics.h> // room_join, room_leave, room_participant_path
 #include <cvc/ariadne/conference/room_net.h>        // room_device_tag, the device leaf
+#include <cvc/ariadne/conference/room_people.h>     // and its people (OW3)
 #include <cvc/ariadne/conference/room_pose_relay.h> // the pose stream (with the entities)
 #include <cvc/ariadne/conference/room_rules.h>      // write_room_rules: a world's rules
 #include <cvc/ariadne/conference/room_scene.h>      // seed_default_scene, seed_large_demo_scene
@@ -257,6 +258,10 @@ struct relay_options {
   bool pose_stream = false;
   // Each viewer's area of interest for the entities (arisrv --entity-aoi-m; 0: every one).
   double entity_aoi_m = 0.0;
+  // One world (ARIADNE_WORLDS.md section 18.2), as arisrv runs a document's world: the server
+  // holon runs it (attach_world), so its people are bodies there (room_people_relay, OW3).
+  bool one_world = false;
+  std::string grpc_listen = "127.0.0.1:0"; // where the gRPC plane listens (--state-listen)
 };
 
 // The relay, as arisrv builds it, stepped by the test.
@@ -308,7 +313,7 @@ public:
     grpc.set_device_pins(pins);
     grpc.set_media_shaper(
         [this](const cvc::media_frame &f, const std::string &v) { return shaper.shape(f, v); });
-    grpc.start("127.0.0.1:0", kRelayId, "conf");
+    grpc.start(opt.grpc_listen, kRelayId, "conf");
     grpc.set_relay(true);
     grpc.register_shard(shard.get());
     planes.push_back(&grpc);
@@ -373,6 +378,14 @@ public:
         doc.reset();
       }
     }
+    if (doc && opt.one_world)
+      if (cvc::ariadne::SceneWorld *w = doc->runtime().scene_world()) {
+        std::string why;
+        if (server.attach_world(w, &why))
+          doc->runtime().set_world_external(true);
+        else
+          ADD_FAILURE() << "one world: " << why;
+      }
   }
 
   ~test_relay() {
@@ -448,10 +461,21 @@ public:
     if (poses) {
       const cvc::ariadne::SceneWorld *w = doc ? doc->runtime().scene_world() : nullptr;
       entities = &entity_relay.step(app, kRoom, w ? w->vehicles() : nullptr);
+      // And the world's people beside them (OW3), as arisrv sends them.
+      const std::vector<cvc::ariadne::pose_subject> &people =
+          people_relay.step(app, kRoom, w ? w->people() : nullptr, server);
+      if (!people.empty()) {
+        _subjects = *entities;
+        _subjects.insert(_subjects.end(), people.begin(), people.end());
+        entities = &_subjects;
+      }
     }
     ra::relay_room_step(*shard, planes, aoi.get(), server, now_s(), opt.trim);
     if (poses) {
       const std::shared_ptr<const ra::aoi_snapshot> tiers = aoi ? aoi->snapshot() : nullptr;
+      // The room's watchers (room_watch), sent the entities alone: arisrv lists them in its ~1 s
+      // link pass, from the links holding their pids; the harness lists them every step.
+      poses->set_watchers(ra::room_watchers(app, kRoom));
       poses->step(server, steps, tiers.get(), entities);
     }
     // arisrv's device tags (its ~1 s link pass): each present participant's, from the link
@@ -639,6 +663,8 @@ public:
   std::unique_ptr<ra::room_aoi_relay> aoi;
   std::unique_ptr<ra::room_pose_relay> poses; // opt.pose_stream
   ra::room_entity_relay entity_relay;
+  ra::room_people_relay people_relay;
+  std::vector<cvc::ariadne::pose_subject> _subjects; // the vehicles' and the people's, this step
   std::vector<cvc::state_transport *> planes;
   std::map<std::string, std::pair<double, double>> place_on_join;
   std::map<std::string, double> joined_at; // when the server holon (and so the AOI) first had it
@@ -764,7 +790,7 @@ public:
       }
       entities.pump(app, kRoom);
     }
-    cvc::ariadne::client_pump(h, app, kRoom, pid);
+    cvc::ariadne::client_pump(h, app, kRoom, pid, -1.0, pump_entities ? &entities : nullptr);
     if (echo)
       write_echo();
     if (tp)
@@ -819,6 +845,8 @@ public:
   // Read the snapshots as a client from before the joint block does: its protobuf skips the field
   // (PoseEntry.joints), so its entries have none and nothing says the relay sends them.
   bool skip_joints = false;
+  // client_pump given the room's entities and people (entities), as a drawn client gives them.
+  bool pump_entities = false;
   cvc::ariadne::entity_playout entities;
   std::string token;  // the room token its connection presents ("" = none)
   std::string device; // the device id its Hello carries ("" = none)
@@ -1544,20 +1572,8 @@ TEST(RoomRelayLoopbackTest, ServerDocumentPublishesItsNamespaceOnly) {
     EXPECT_EQ(c->app.root().findDescendant("ui.docs.arisrv"), nullptr) << c->pid;
 }
 
-// A relay session that presents a credential (relay_session.h: relay: token: credential:NAME, an
-// OIDC sign-in's) joins once the credential holds a token, from its pump(): until then room-call
-// has no client, and a session waiting for its credential is said to.
-// The server document's world runs on the relay (ServerDocument), and a client sees its vehicles:
-// who they are in the room's entities section, where they are on the pose stream, played out and
-// moving (ARIADNE_WORLDS.md WD3; arisrv --doc cvc://worlds/traffic.ari runs the same path).
-TEST(RoomRelayLoopbackTest, AClientSeesTheServerWorldsVehiclesMove) {
-  if (!cvc::ariadne::AppRuntime::have_yaml())
-    GTEST_SKIP() << "built without yaml-cpp";
-  if (!cvc::physics::backend_available(cvc::physics::backend::jolt))
-    GTEST_SKIP() << "no Jolt in this build";
-  relay_options o;
-  o.pose_stream = true;
-  o.doc = R"(meta: { name: traffic, min_libcvc: 3.7.5 }
+// A server document whose world runs six rovers that nav@1 drives, on a 120 m square.
+constexpr const char *kSixRoversDoc = R"(meta: { name: traffic, min_libcvc: 3.7.5 }
 requires: [relay, scene.physics]
 world:
   vehicles:
@@ -1575,6 +1591,18 @@ scene:
       transform: { position: [0, 0, -0.5] }
       body: static
 )";
+
+// The server document's world runs on the relay (ServerDocument), and a client sees its vehicles:
+// who they are in the room's entities section, where they are on the pose stream, played out and
+// moving (ARIADNE_WORLDS.md WD3; arisrv --doc cvc://worlds/traffic.ari runs the same path).
+TEST(RoomRelayLoopbackTest, AClientSeesTheServerWorldsVehiclesMove) {
+  if (!cvc::ariadne::AppRuntime::have_yaml())
+    GTEST_SKIP() << "built without yaml-cpp";
+  if (!cvc::physics::backend_available(cvc::physics::backend::jolt))
+    GTEST_SKIP() << "no Jolt in this build";
+  relay_options o;
+  o.pose_stream = true;
+  o.doc = kSixRoversDoc;
   test_relay r(o);
   ASSERT_FALSE(HasFailure());
   ASSERT_NE(r.doc, nullptr);
@@ -1618,6 +1646,180 @@ scene:
     ASSERT_TRUE(A.entities.pose(e.id, p));
     EXPECT_LT(std::hypot(p.position.x - e.x, p.position.y - e.y), 3.0) << "entity " << e.id;
   }
+}
+
+// A relay: document's host that asks for the room's entities (relay_join::entities, the block's
+// entities: true; ARIADNE.md 9.8.3) watches them without joining the room: its session writes its
+// watch leaf (room_watch), the relay lists it as a watcher (room_watchers, room_pose_relay::
+// set_watchers) and sends it every vehicle on the pose stream, and the session plays them out
+// (entities()), moving. The roster never lists it, and the server holon has no such participant.
+// A relay that goes takes the vehicles with it; the session dials the one that comes back on that
+// address, writes its leaf again in the new relay's tree, and they come back. A session that never
+// asks (play_entities) gets none.
+TEST(RoomRelayLoopbackTest, ARelaySessionWatchingPlaysOutTheServerWorldsVehicles) {
+  if (!cvc::ariadne::AppRuntime::have_yaml())
+    GTEST_SKIP() << "built without yaml-cpp";
+  if (!cvc::physics::backend_available(cvc::physics::backend::jolt))
+    GTEST_SKIP() << "no Jolt in this build";
+  relay_options o;
+  o.pose_stream = true;
+  o.doc = kSixRoversDoc;
+  auto r = std::make_unique<test_relay>(o);
+  ASSERT_FALSE(HasFailure());
+  ASSERT_NE(r->doc, nullptr);
+  const std::string address = r->grpc.listen_address();
+  ra::relay_join j;
+  j.url = "grpc://" + address;
+  j.room = kRoom;
+  j.entities = true;
+  cvc::app client;
+  ra::relay_session session(client);
+  ASSERT_EQ(session.begin(j), "");
+  EXPECT_TRUE(session.entities_asked());
+  session.play_entities();
+  EXPECT_EQ(session.entities(), nullptr) << "not joined yet";
+  // Another host joined the same way that never asks for them.
+  cvc::app other;
+  ra::relay_session plain(other);
+  ra::relay_join pj = j;
+  pj.entities = false;
+  ASSERT_EQ(plain.begin(pj), "");
+  EXPECT_FALSE(plain.entities_asked());
+
+  const auto pump_for = [&](double seconds, const std::function<bool()> &until) {
+    const auto end = std::chrono::steady_clock::now() + std::chrono::duration<double>(seconds);
+    while (std::chrono::steady_clock::now() < end) {
+      session.pump();
+      plain.pump();
+      if (r)
+        r->step();
+      if (until && until())
+        return true;
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    return until ? until() : true;
+  };
+  const auto shown = [&] {
+    const cvc::ariadne::entity_playout *e = session.entities();
+    return e ? e->shown().size() : std::size_t(0);
+  };
+  const auto all_shown = [&] {
+    const cvc::ariadne::entity_playout *e = session.entities();
+    return e && e->shown().size() == 6 && e->entities().size() == 6;
+  };
+  ASSERT_TRUE(pump_for(15.0, all_shown))
+      << "the watcher sees " << shown() << " entities; " << session.status();
+  ASSERT_TRUE(plain.joined()) << plain.status();
+  EXPECT_EQ(plain.entities(), nullptr) << "a session that never asked plays none out";
+  // A watcher, not a participant.
+  const std::string pid = session.pid();
+  for (const ra::room_participant &p : ra::room_roster(r->app, kRoom))
+    EXPECT_NE(p.pid, pid) << "the roster lists the watcher";
+  EXPECT_FALSE(r->server.has_participant(pid));
+  const std::vector<std::string> watchers = ra::room_watchers(r->app, kRoom);
+  EXPECT_EQ(watchers, std::vector<std::string>{pid}) << "the plain session is no watcher";
+
+  // They move as the relay's nav@1 drives them.
+  const auto positions = [&] {
+    std::map<std::uint64_t, cvc::physics::vec3> at;
+    if (const cvc::ariadne::entity_playout *e = session.entities())
+      for (std::uint64_t id : e->shown()) {
+        cvc::physics::pose p;
+        if (e->pose(id, p))
+          at[id] = p.position;
+      }
+    return at;
+  };
+  const std::map<std::uint64_t, cvc::physics::vec3> start = positions();
+  ASSERT_EQ(start.size(), 6u);
+  pump_for(2.0, nullptr);
+  const std::map<std::uint64_t, cvc::physics::vec3> later = positions();
+  ASSERT_EQ(later.size(), 6u);
+  double moved = 0.0;
+  for (const auto &[id, p] : later) {
+    const auto it = start.find(id);
+    ASSERT_NE(it, start.end()) << "entity " << id;
+    moved = std::max(moved, std::hypot(p.x - it->second.x, p.y - it->second.y));
+  }
+  EXPECT_GT(moved, 1.0) << "the watcher sees them move";
+
+  // The relay goes: the session loses its link, and the vehicles go with it.
+  r.reset();
+  ASSERT_TRUE(pump_for(15.0, [&] { return !session.joined(); })) << session.status();
+  EXPECT_EQ(session.entities(), nullptr);
+  // One back on the same address, with a fresh tree: the session joins it again, writes its leaf
+  // there, and is sent every vehicle again.
+  relay_options again = o;
+  again.grpc_listen = address;
+  r = std::make_unique<test_relay>(again);
+  ASSERT_FALSE(HasFailure());
+  ASSERT_TRUE(pump_for(30.0, [&] { return session.joins() >= 2 && all_shown(); }))
+      << "after the relay came back the watcher sees " << shown() << " entities; "
+      << session.status() << ", joins " << session.joins();
+  EXPECT_EQ(ra::room_watchers(r->app, kRoom), std::vector<std::string>{pid});
+  EXPECT_FALSE(r->server.has_participant(pid));
+  EXPECT_EQ(plain.entities(), nullptr);
+}
+
+// A host that removes its copy of the room (arigl does as a world link to the room closes: the
+// link's replica and the session's are the same nodes) has the session take it again
+// (refetch_room): the relay sends a link the whole tree only as it opens, so the session dials
+// again, and the room's entities section, the vehicles' names and looks, comes back with it.
+TEST(RoomRelayLoopbackTest, ARelaySessionTakesItsRoomAgainOnceItsCopyIsRemoved) {
+  if (!cvc::ariadne::AppRuntime::have_yaml())
+    GTEST_SKIP() << "built without yaml-cpp";
+  if (!cvc::physics::backend_available(cvc::physics::backend::jolt))
+    GTEST_SKIP() << "no Jolt in this build";
+  relay_options o;
+  o.pose_stream = true;
+  o.doc = kSixRoversDoc;
+  test_relay r(o);
+  ASSERT_FALSE(HasFailure());
+  ASSERT_NE(r.doc, nullptr);
+  ra::relay_join j;
+  j.url = "grpc://" + r.grpc.listen_address();
+  j.room = kRoom;
+  j.entities = true;
+  cvc::app client;
+  ra::relay_session session(client);
+  ASSERT_EQ(session.begin(j), "");
+  session.play_entities();
+  const auto pump_for = [&](double seconds, const std::function<bool()> &until) {
+    const auto end = std::chrono::steady_clock::now() + std::chrono::duration<double>(seconds);
+    while (std::chrono::steady_clock::now() < end) {
+      session.pump();
+      r.step();
+      if (until())
+        return true;
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    return until();
+  };
+  const std::string room_path = std::string("conf.rooms.") + kRoom;
+  const auto section = [&] {
+    return client.root().findDescendant(room_path + cvc::state::SEPARATOR + "entities");
+  };
+  const auto all_shown = [&] {
+    const cvc::ariadne::entity_playout *e = session.entities();
+    return e && e->shown().size() == 6 && e->entities().size() == 6 && section() != nullptr;
+  };
+  ASSERT_TRUE(pump_for(15.0, all_shown)) << session.status();
+  EXPECT_EQ(session.joins(), 1u);
+
+  cvc::state *rooms = client.root().findDescendant("conf.rooms");
+  ASSERT_NE(rooms, nullptr);
+  rooms->removeChild(kRoom);
+  ASSERT_EQ(section(), nullptr);
+  session.refetch_room("the test removed it");
+  ASSERT_TRUE(pump_for(30.0, [&] { return session.joins() >= 2 && all_shown(); }))
+      << "after the refetch: " << session.status() << ", joins " << session.joins();
+  EXPECT_EQ(ra::room_watchers(r.app, kRoom), std::vector<std::string>{session.pid()});
+
+  // A session not joined has nothing to take again: its next join brings the room.
+  cvc::app idle;
+  ra::relay_session unjoined(idle);
+  unjoined.refetch_room("nothing to do");
+  EXPECT_FALSE(unjoined.started());
 }
 
 // Each viewer's area of interest for the world's entities (ARIADNE_WORLDS.md section 18.7): a
@@ -1677,6 +1879,69 @@ scene:
     ASSERT_TRUE(A.entities.pose(far_id, p));
     EXPECT_LT(std::hypot(p.position.x - 250.0, p.position.y), 3.0) << "where it is";
   }
+}
+
+// The world's people (ARIADNE_WORLDS.md section 18.4, OW3): a person the relay's world runs, its
+// driver nav@1, is a body in the relay's holon; a client learns of it from the room's people
+// section and shows it from the pose stream as a peer, walking where the relay has it. It is no
+// participant on either side.
+TEST(RoomRelayLoopbackTest, AClientSeesTheServerWorldsPeopleWalk) {
+  if (!cvc::ariadne::AppRuntime::have_yaml())
+    GTEST_SKIP() << "built without yaml-cpp";
+  if (!cvc::physics::backend_available(cvc::physics::backend::jolt))
+    GTEST_SKIP() << "no Jolt in this build";
+  relay_options o;
+  o.pose_stream = true;
+  o.one_world = true;
+  o.doc = R"(meta: { name: plaza, min_libcvc: 3.7.5 }
+requires: [relay, scene.physics]
+world:
+  avatars:
+    start:
+      - { name: walker, at: [-30, 4], heading: 0, goal: [30, 4] }
+scene:
+  physics: {}
+  world: { source: square, cell: 2 }
+  nodes:
+    - node: square
+      world: square
+      source: { box: { size: [120, 120, 1] } }
+      transform: { position: [0, 0, -0.5] }
+      body: static
+)";
+  test_relay r(o);
+  ASSERT_FALSE(HasFailure());
+  ASSERT_NE(r.doc, nullptr);
+  const std::vector<link_kind> kinds = link_kinds();
+  client_list own;
+  own.push_back(std::make_unique<test_client>("A", kinds[0]));
+  own[0]->stream = true;
+  own[0]->pump_entities = true;
+  const std::vector<test_client *> cs = ptrs(own);
+  test_client &A = *cs[0];
+  ASSERT_NO_FATAL_FAILURE(bring_up(r, cs));
+
+  const std::string pid = cvc::ariadne::world_person_pid(1);
+  const auto shown = [&] { return A.h.has_participant(pid) && A.h.pose_known(pid); };
+  ASSERT_TRUE(run_room(r, cs, 8.0, {}, shown)) << "A has " << A.h.people().size() << " people, "
+                                               << A.entities.people().size() << " in the section";
+  EXPECT_EQ(r.server.people(), std::vector<std::string>{pid});
+  EXPECT_EQ(r.server.participants(), std::vector<std::string>{"A"});
+  EXPECT_EQ(A.h.people(), std::vector<std::string>{pid});
+  ASSERT_EQ(A.entities.people().size(), 1u);
+  EXPECT_EQ(A.entities.people().front().name, "walker");
+  EXPECT_EQ(A.entities.people().front().driver, "nav@1");
+  const cvc::physics::pose start = A.h.display_pose(pid);
+  run_room(r, cs, 3.0);
+  const cvc::physics::pose now = A.h.display_pose(pid);
+  const cvc::physics::body_state relay = r.server.state(pid);
+  std::printf("  a world's person: A shows it at (%.2f, %.2f), %.2f m on; the relay has it at "
+              "(%.2f, %.2f)\n",
+              now.position.x, now.position.y, now.position.x - start.position.x, relay.position.x,
+              relay.position.y);
+  EXPECT_GT(now.position.x - start.position.x, 2.0) << "the relay's nav@1 walks it, and A sees it";
+  EXPECT_LT(std::hypot(now.position.x - relay.position.x, now.position.y - relay.position.y), 1.5)
+      << "where the relay has it, but for the playout's delay";
 }
 
 // A server document simulates two vehicles of its own and publishes their poses as a table
@@ -1792,6 +2057,9 @@ scene:
   EXPECT_TRUE(entity("Lead", lead));
 }
 
+// A relay session that presents a credential (relay_session.h: relay: token: credential:NAME, an
+// OIDC sign-in's) joins once the credential holds a token, from its pump(): until then room-call
+// has no client, and a session waiting for its credential is said to.
 TEST(RoomRelayLoopbackTest, ARelaySessionJoinsOnceItsCredentialHoldsAToken) {
   test_relay r(relay_options{});
   cvc::app client;
@@ -1842,6 +2110,67 @@ TEST(RoomRelayLoopbackTest, ARelaySessionJoinsOnceItsCredentialHoldsAToken) {
             "https://ops.example.com:7700");
   EXPECT_EQ(ra::relay_credential_origin("ws://h:80/app-ws"), "http://h:80");
   EXPECT_EQ(ra::relay_credential_origin("https://h"), "");
+}
+
+// An optional join (relay_join::optional, a relay: block's optional: true; transfix/libcvc#2031)
+// the relay does not answer says why and leaves the session started: room-call has no client,
+// relay.status says the relay is unreachable, and pump() dials again until a relay started later
+// on that address admits it. A join that is not optional leaves it as it was, as before.
+TEST(RoomRelayLoopbackTest, AnOptionalJoinDialsAgainUntilItsRelayComes) {
+  std::string address; // a port nothing listens on once its relay has gone
+  {
+    test_relay gone(relay_options{});
+    address = gone.grpc.listen_address();
+  }
+  ra::relay_join j;
+  j.url = "grpc://" + address;
+  j.room = kRoom;
+  {
+    cvc::app plain;
+    ra::relay_session needed(plain);
+    EXPECT_EQ(needed.join(j, std::chrono::milliseconds(300)), "relay: could not reach " + j.url);
+    EXPECT_FALSE(needed.started()) << "a join that is not optional is not dialed again";
+  }
+  cvc::app client;
+  ra::relay_session session(client);
+  session.set_status_path("relay");
+  j.optional = true;
+  EXPECT_EQ(session.join(j, std::chrono::milliseconds(300)), "relay: could not reach " + j.url);
+  EXPECT_TRUE(session.started()) << "an optional join is dialed again";
+  EXPECT_FALSE(session.joined());
+  EXPECT_EQ(ra::room_call_client::for_app(client), nullptr) << "room-call has no client";
+  EXPECT_EQ(session.status().rfind("unreachable: could not reach " + j.url + "; dialing again", 0),
+            0u)
+      << session.status();
+  session.show_status(); // as a host does at the load, before init:
+  EXPECT_EQ(tree_value(client, "relay.status"), "unreachable: could not reach " + j.url);
+  EXPECT_EQ(tree_value(client, "relay.joins"), "0");
+  // Still unreachable after a dial from the frames, and said so throughout.
+  const auto pump_for = [&](double seconds, const std::function<void()> &step,
+                            const std::function<bool()> &until) {
+    const auto end = std::chrono::steady_clock::now() + std::chrono::duration<double>(seconds);
+    while (std::chrono::steady_clock::now() < end) {
+      session.pump();
+      if (step)
+        step();
+      if (until && until())
+        return true;
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    return until ? until() : true;
+  };
+  ASSERT_TRUE(pump_for(5.0, nullptr, [&] { return session.dialing(); })) << session.status();
+  EXPECT_EQ(tree_value(client, "relay.status"), "unreachable: could not reach " + j.url);
+  // A relay on that address now: the dial under way, or the next, joins it.
+  relay_options o;
+  o.grpc_listen = address;
+  test_relay r(o);
+  const auto relay_steps = [&] { r.step(); };
+  ASSERT_TRUE(pump_for(45.0, relay_steps, [&] { return session.joined(); })) << session.status();
+  EXPECT_EQ(session.joins(), 1u);
+  EXPECT_NE(ra::room_call_client::for_app(client), nullptr);
+  EXPECT_EQ(tree_value(client, "relay.status"), "joined");
+  EXPECT_EQ(tree_value(client, "relay.joins"), "1");
 }
 
 // A credential the relay refuses is handed back to the token source as `rejected` on the next dial,

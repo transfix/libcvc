@@ -44,6 +44,14 @@
 //   --oidc-client I=ID    sign in to issuer I as client ID (repeatable; implies --net)
 //   --oidc-redirect-uri U a browser page's OAuth redirect URI
 //   --no-browser          never open the user's browser (sign-in shows a device code instead)
+//   --proc-allow LINE     let the outermost document run a program with the arguments LINE
+//                         allows (proc_host.h, cvc/core/proc_policy.h; repeatable)
+//   --proc-policy FILE    ... FILE's allow, env and limit lines (repeatable)
+//   --proc-env NAME[=V]   programs also get NAME, from this environment or set to V (repeatable)
+//   --proc-allow-any      the outermost document may run any program, with any arguments
+//   --proc-max-live N, --proc-timeout S, --proc-max-output B, --proc-channel-capacity B,
+//   --proc-kill-grace S, --proc-rate N
+//                         its programs' limits (cvc::process::ProcLimits)
 //   --python-path DIR     a scripting host (arix, ariglx): DIR on its Python's sys.path
 //   (repeatable)
 //   --relay URL           join the relay at URL, as a document's relay: block does (ari and the
@@ -58,7 +66,9 @@
 // or one missing its value is an error.
 #pragma once
 
+#include <cstdint>
 #include <cvc/ariadne/net_host.h> // NetHostConfig
+#include <cvc/ariadne/proc_host.h> // ProcHostConfig
 #include <string>
 #include <utility>
 #include <vector>
@@ -89,10 +99,17 @@ struct HostOptions {
   // button in a document that answers only the user's own input (request.open, ARIADNE_SHELL.md
   // 4.12).
   std::vector<std::string> clicks;
+  // --input FILE (ari snapshot): a scripted input (docs/ARIADNE.md §13, input_script.h) played
+  // after the frames and any --click, a step a frame; "-" reads it from stdin.
+  std::string input;
   double timeout = 0; // --timeout SECONDS (ari test); 0 = the default
   // --action-time SECONDS (ari test): how long one program may run
   // (ariadne.limits.action_max_time); below 0 = the run's timeout, 0 = no limit.
   double action_time = -1;
+  // --max-steps N (ari test): how many steps one program may take
+  // (ariadne.limits.action_max_steps, 5000 in a running app); below 0 = that default, 0 = no cap.
+  // A tests: case's own max_steps: replaces it for that case.
+  std::int64_t max_steps = -1;
   bool ansi = false;
   std::string png;
   std::string mp4;      // --mp4 FILE: snapshot records its --seconds of frames as a video
@@ -109,7 +126,10 @@ struct HostOptions {
   // across runs (AppRuntime::set_settings_store), and where ("" = the user's config dir).
   bool saved_settings = true;
   std::string settings_dir;
+  // --appearance THEME: the look this run draws in (AppRuntime::set_appearance), "" = the user's.
+  std::string appearance;
   NetHostConfig net;                    // --net, --net-allow, --net-policy, --credential-store
+  ProcHostConfig proc; // --proc-allow, --proc-policy, --proc-env, --proc-allow-any, the limits
   std::string media_play;               // --media-play auto|always|never; "" = auto (§5.13)
   std::string exec_policy; // --exec-policy round_robin|priority|priority_rr; "" = the app's
   std::vector<std::string> python_path; // --python-path DIR: a scripting host's sys.path entries

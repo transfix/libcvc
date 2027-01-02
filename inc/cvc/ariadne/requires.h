@@ -21,6 +21,7 @@
 #include <cvc/ariadne/backend.h>
 #include <functional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace cvc {
@@ -46,6 +47,7 @@ struct HostFacts {
   bool oidc_redirect = false;    // ... by sending a browser page to the provider and back
   bool browser = false;          // open-url can open the user's browser here
   bool relay = false;            // the document is a relay's server document (server_document.h)
+  bool saved_mounted = false;    // a mounted application's saved: keys are kept across runs
 };
 
 // One capability token and what it means.
@@ -74,6 +76,18 @@ bool has_script_engine(cvc::app &app, const std::string &language);
 // scripting hosts, arix, ariglx or arisrvx"), and for `relay`, that a server document runs on
 // the relay (arisrv --doc). "" when there is nothing to add.
 std::string capability_hint(cvc::app &app, const std::string &name);
+
+// The load warning for an optional entry this host lacks: "optional requirement ENTRY is not
+// available on this host", ENTRY being its name (with its meaning, for a capability token) and
+// the module that listed it.
+std::string optional_requirement_warning(const std::string &entry);
+
+// docs/ARIADNE.md §13: whether a load warning says only that this host lacks an entry the
+// document (or one of its modules) listed as optional in requires: (optional_requirement_warning;
+// a leading "ari: " is allowed). It is a note, not a fault: the document said it copes, and
+// (has? NAME) tells its programs. `ari test` and `arigl test` report it as a note and do not fail
+// the document on it, and a mount's is not posted to the notification feed (§5.24).
+bool is_optional_requirement_warning(std::string_view warning);
 
 // The names a program applies as functions but does not define itself, in first-appearance order,
 // each once: the heads of its calls, minus special forms, quoted data, and the names it binds

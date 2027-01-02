@@ -2139,6 +2139,16 @@ std::string DataStore::base_of(const std::string &scope) const {
   return found;
 }
 
+std::map<std::string, std::string> DataStore::entries_under(const std::string &scope) const {
+  std::map<std::string, std::string> out;
+  std::lock_guard<std::mutex> lock(impl_->mu);
+  for (const auto &[entry, node] : impl_->links)
+    if (entry.size() > scope.size() && entry.compare(0, scope.size(), scope) == 0 &&
+        entry[scope.size()] == cvc::state::SEPARATOR[0])
+      out.emplace(entry, node);
+  return out;
+}
+
 std::string DataStore::resolve(const std::string &path) const {
   cvc::state *s = cvc::state::instance(impl_->app).findThroughLinks(path);
   if (!s)
@@ -2151,15 +2161,18 @@ std::string DataStore::resolve(const std::string &path) const {
              : "";
 }
 
-std::string DataStore::set_output(const std::string &path, const std::string &item,
-                                  const boost::any &payload) {
+bool data_store_key(const std::string &name) {
   const char *const own[] = {"status",    "error", "progress", "bytes", "sha256", "uri",
                              "canonical", "as",    "size",     "rev",   "files"};
+  return std::any_of(std::begin(own), std::end(own), [&](const char *k) { return name == k; });
+}
+
+std::string DataStore::set_output(const std::string &path, const std::string &item,
+                                  const boost::any &payload) {
   if (item.empty() || item.find(cvc::state::SEPARATOR) != std::string::npos)
     throw std::invalid_argument("data-put: '" + item + "' is not an output name (one word)");
-  for (const char *k : own)
-    if (item == k)
-      throw std::invalid_argument("data-put: '" + item + "' is the store's own key, not an output");
+  if (data_store_key(item))
+    throw std::invalid_argument("data-put: '" + item + "' is the store's own key, not an output");
   if (payload.empty())
     throw std::invalid_argument("data-put: nothing to put as " + item);
   const std::string node = resolve(path);

@@ -2747,11 +2747,16 @@ struct world_opts {
   // (frozen), with the world's natives and intrinsics in a scope over them.
   bool group = false;
   std::string base = "own";
+  // msg.*'s flow (IO-1, channel_flow.h): `other` gives one channel the programs never use a
+  // policy, so the scheduler's channel table is not empty and every undeclared key's send,
+  // delivery and pop looks it up; `none` (the default) leaves the table empty.
+  std::string flow = "none";
   static world_opts of(const point_ctx &pc) {
     world_opts o;
     o.policy = policy_of(pc.s("policy", "rr"));
     o.locks = pc.s("locks", "none");
     o.inherit = pc.s("inherit", "on") != "off";
+    o.flow = pc.s("flow", "none");
     return o;
   }
 };
@@ -2843,6 +2848,8 @@ struct world {
       ictx.node_id = "local";
       se::register_intrinsics(env, &ictx);
     }
+    if (o.flow == "other")
+      base().declare_channel("bench.other", {8, false, se::channel_full::refuse});
   }
   world(const world &) = delete;
   world &operator=(const world &) = delete;
@@ -3813,6 +3820,22 @@ void add_policy_and_locks(scenario &sc) {
     if (locks != "none" && locks != "private" && locks != "shared") {
       std::printf("  %-28s %-9s %-34s skipped: locks=%s is not none, private or shared\n",
                   pc.sc.name.c_str(), exec.c_str(), params_text(pc.params).c_str(), locks.c_str());
+      return false;
+    }
+    return !prev || prev(exec, pc);
+  };
+}
+
+// msg.*'s flow sweep key (world_opts::flow): none (the default) or other. Any other value is
+// skipped rather than run as none, where its records would name a point they did not measure.
+void add_flow(scenario &sc) {
+  for (sizes_t *s : {&sc.sizes, &sc.smoke})
+    s->push_back({"flow", {"none"}});
+  sc.accept = [prev = std::move(sc.accept)](const std::string &exec, const point_ctx &pc) {
+    const std::string flow = pc.s("flow", "none");
+    if (flow != "none" && flow != "other") {
+      std::printf("  %-28s %-9s %-34s skipped: flow=%s is not none or other\n", pc.sc.name.c_str(),
+                  exec.c_str(), params_text(pc.params).c_str(), flow.c_str());
       return false;
     }
     return !prev || prev(exec, pc);
@@ -6570,6 +6593,7 @@ std::vector<scenario> make_scenarios() {
     sc.smoke = {{"r", {"100"}}, {"bystanders", {"0", "10"}}, {"driver", {"spin"}}};
     sc.async_only = {"driver"};
     add_policy_and_locks(sc);
+    add_flow(sc);
     sc.run = [](point_ctx &pc) {
       const int64_t r = pc.i("r");
       const std::string a =
@@ -6602,6 +6626,7 @@ std::vector<scenario> make_scenarios() {
     sc.smoke = {{"m", {"200"}}, {"driver", {"spin"}}};
     sc.async_only = {"driver"};
     add_policy_and_locks(sc);
+    add_flow(sc);
     sc.run = [](point_ctx &pc) {
       const int64_t mm = pc.i("m");
       const std::string prod = loop_src(mm, "", "(msg-send \"bench.q\" \"x\")", "i");
@@ -6633,6 +6658,7 @@ std::vector<scenario> make_scenarios() {
     sc.smoke = {{"k", {"4"}}, {"m", {"10"}}, {"driver", {"spin"}}};
     sc.async_only = {"driver"};
     add_policy_and_locks(sc);
+    add_flow(sc);
     sc.run = [](point_ctx &pc) {
       const int64_t k = pc.i("k"), mm = pc.i("m");
       const std::string recv = "(begin (set c 0) (while (< c " + istr(mm) +
@@ -6694,6 +6720,7 @@ std::vector<scenario> make_scenarios() {
     sc.smoke = {{"k", {"4"}}, {"m", {"5"}}, {"driver", {"spin"}}};
     sc.async_only = {"driver"};
     add_policy_and_locks(sc);
+    add_flow(sc);
     sc.run = [](point_ctx &pc) {
       const int64_t k = pc.i("k"), mm = pc.i("m");
       std::vector<std::string> src, expect;
@@ -6726,6 +6753,71 @@ std::vector<scenario> make_scenarios() {
   }
   {
     scenario sc;
+    sc.name = "msg.tee";
+    sc.what = "one producer sending m messages of `bytes` bytes on a channel whose tee copies each "
+              "to k channels (IO-1b), each read by its own consumer; the channel and its copies "
+              "are capacity 64, full: wait, so the slowest reader paces the producer: ns per "
+              "send against k, and what each copy adds";
+    sc.executors = both_sched;
+    sc.sizes = {
+        {"k", {"0", "1", "8"}}, {"bytes", {"16", "65536"}}, {"m", {"2000"}}, {"driver", {"spin"}}};
+    sc.smoke = {{"k", {"0", "2"}}, {"bytes", {"16"}}, {"m", {"50"}}, {"driver", {"spin"}}};
+    sc.async_only = {"driver"};
+    add_policy_and_locks(sc);
+    sc.run = [](point_ctx &pc) {
+      const int64_t k = pc.i("k"), mm = pc.i("m"), nbytes = std::max<int64_t>(1, pc.i("bytes"));
+      const auto reader = [&](const std::string &ch) {
+        return "(begin (set c 0) (while (< c " + istr(mm) + ") (begin (msg-recv \"" + ch +
+               "\") (set c (+ c 1)))) c)";
+      };
+      std::vector<std::string> src, expect, copies;
+      for (int64_t j = 0; j < k; ++j) {
+        copies.push_back("bench.tee" + istr(j));
+        src.push_back(reader(copies.back()));
+        expect.push_back(istr(mm));
+      }
+      src.push_back(reader("bench.q"));
+      expect.push_back(istr(mm));
+      src.push_back(loop_src(mm, "(set p (bench-payload))", "(msg-send \"bench.q\" p)", "i"));
+      expect.push_back(istr(mm));
+      se::channel_flow_policy paced;
+      paced.capacity = 64;
+      paced.full = se::channel_full::wait;
+      se::channel_flow_policy primary = paced;
+      primary.copies = copies;
+      const std::string payload(static_cast<std::size_t>(nbytes), 'x');
+      const world_opts wo = world_opts::of(pc);
+      auto app = make_app();
+      pc.reps([&](meter &m, rep_out &o) {
+        world w(pc.executor, app.get(), wo);
+        se::builtins::register_fn(w.env, "bench-payload", [&](std::span<const se::value_t>) {
+          return se::value_t(payload);
+        });
+        for (const std::string &c : copies)
+          if (!w.ictx.sched->declare_channel(c, paced)) {
+            o.fail("declare_channel refused " + c);
+            return;
+          }
+        if (!w.ictx.sched->declare_channel("bench.q", primary)) {
+          o.fail("declare_channel refused bench.q");
+          return;
+        }
+        run_flood(w, pc, m, o, src, expect, "extend", true);
+        for (const std::string &c : copies)
+          if (const se::channel_stats st = w.ictx.sched->get_channel_stats(c);
+              st.sent != static_cast<uint64_t>(mm)) {
+            o.fail(c + " took " + std::to_string(st.sent) + " copies, not " + istr(mm));
+            return;
+          }
+        o.iterations = mm;
+        o.extra.d("ns_per_send", double(m.wall()) / double(mm))
+            .d("copies_per_s", double(k * mm) * 1e9 / double(m.wall()));
+      });
+    };
+    all.push_back(std::move(sc));
+  }
+  {
+    scenario sc;
     sc.name = "msg.ingress";
     sc.what = "t native threads calling async_scheduler::post_message (the thread-safe entry) "
               "into r parked receivers: messages/s and post->receive latency (the ingress "
@@ -6735,6 +6827,7 @@ std::vector<scenario> make_scenarios() {
     sc.smoke = {{"t", {"1", "2"}}, {"r", {"2"}}, {"per", {"100"}}, {"driver", {"spin"}}};
     sc.spawns_threads = true;
     add_policy_and_locks(sc);
+    add_flow(sc);
     sc.run = [](point_ctx &pc) {
       const int64_t nt = pc.i("t"), r = std::max<int64_t>(1, pc.i("r"));
       const int64_t per = pc.i("per") / r * r; // a multiple of r: every receiver gets the same

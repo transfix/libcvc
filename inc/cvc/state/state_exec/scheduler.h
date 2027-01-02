@@ -237,6 +237,10 @@ public:
   bool pause(int pid);
   bool resume(int pid);
   bool kill(int pid);
+  /// kill(pid) with `reason` as the process's exit error (get_exit_error), as
+  /// async_scheduler::kill(pid, reason): a process the snapshot verb ends is "moved"
+  /// (kMovedExitError). False for an unknown or finished pid.
+  bool kill(int pid, const std::string &reason);
 
   /// Put a process to sleep for the given number of seconds.
   /// The process enters `waiting` status and is automatically woken
@@ -271,6 +275,25 @@ public:
 
   /// Number of queued (undelivered) messages for `path`.
   std::size_t pending_message_count(const std::string &path) const;
+
+  // --- Channel flow (IO-1: channel_flow.h) ---
+  bool declare_channel(const std::string &key, const channel_flow_policy &policy) override;
+  send_gate check_send(const std::string &key, std::size_t bytes) override;
+  bool park_sender(int pid, const std::string &key, value_t msg, value_t reply,
+                   std::optional<double> seconds, send_admit_fn admit) override;
+  int close_channel(const std::string &key, const std::string &code,
+                    const std::string &reason) override;
+  std::size_t release_channels(const std::string &prefix) override;
+  bool release_channel(const std::string &key) override;
+  int deliver_past_capacity(const std::string &key, const value_t &msg) override;
+  const channel_end *channel_closed(const std::string &key) const override;
+  channel_stats get_channel_stats(const std::string &key) const override;
+
+  /// Why `pid` can't be moved for want of a codec for IO-1's channel state (channel_flow.h), or
+  /// "": it has a stdio binding (IO-2, IO-Q6 (b)), it is parked as a sender, or it waits on a key
+  /// with state, or a key under its chroot has state (any key, unchrooted). The coordinator's
+  /// migrate and snapshot(pid) refuse it.
+  std::string channel_move_refusal(int pid) const;
 
   /// Total queued messages across all paths.
   std::size_t total_pending_messages() const;
@@ -341,6 +364,12 @@ public:
 
   /// Check if any process is still runnable.
   bool has_runnable() const;
+
+  /// The earliest sleeper's or timed wait's deadline, or nullopt: for a host that waits between
+  /// bounded runs (run_with_stdio, IO-2b).
+  std::optional<std::chrono::steady_clock::time_point> next_deadline() {
+    return procs_.next_timer();
+  }
 
   /// PID of the process currently being stepped (-1 if none).
   int current_pid() const { return current_pid_; }
@@ -437,8 +466,17 @@ public:
   /// chrooted process needs a watch root: std::invalid_argument without one). A call it was waiting
   /// for can't resume: the call raises RuntimeError when the process runs. Returns the pid.
   int restore(process_ptr proc);
-  /// Snapshot process `pid` into `node` (encode_process). False for an unknown pid.
+  /// Snapshot process `pid` into `node` (encode_process). False for an unknown pid, and (IO-1) for
+  /// a process with channel state the codec can't carry yet (channel_move_refusal).
   bool snapshot(int pid, cvc::state &node) const;
+  /// Why process `pid` can't be snapshotted now, as async_scheduler::can_snapshot says for a
+  /// family of one, or "" when it can: it is not here, or is being stepped; it has deep-data work
+  /// in flight; it waits for a lock or holds one; it has channel state the codec can't carry yet
+  /// (channel_move_refusal); or the isolation walk finds something it holds reached by another
+  /// process here, or by a message waiting on a channel. `what`, when given, gets the refusal's
+  /// name as to_string(move_refusal) gives it ("unknown", "current", "data work", "lock wait",
+  /// "holder", "channel flow", "shared"). The snapshot verb reads it between steps.
+  std::string snapshot_refusal(int pid, std::string *what = nullptr) const;
   /// Restore a snapshot(): restore_with(node, env_for) with an env_for that returns `natives`
   /// alone (rebind_natives over every decoded scope, not only the frames'). Pass the environment
   /// the process ran with (execute_options::env) or null for none. Returns the new pid.
@@ -511,6 +549,33 @@ private:
 
   /// Per-path FIFO queue for messages sent when no receiver is waiting.
   std::unordered_map<std::string, std::queue<value_t>> pending_messages_;
+  /// IO-1: the keys with a policy or an end (channel_flow.h). Empty, every message path takes
+  /// today's way after one check.
+  detail::channel_table channels_;
+  // As async_scheduler's (IO-1).
+  void channel_popped(const std::string &key, std::size_t bytes);
+  void prune_senders(detail::channel_table::entry &e, const std::string &key);
+  bool parked_sender(const process &p, const std::string &key) const;
+  // Answer `p`, waiting on a closed channel with nothing queued: nil after done, else a raise of
+  // a fresh error at its receive.
+  void answer_closed(process &p, const channel_end &end);
+  void wake_with(process &p, const value_t &v);
+  // Wake the senders parked on `key` with the closed reply, or a print's raise with `end`
+  // (IO-2); their messages are dropped.
+  void wake_senders_closed(std::deque<detail::channel_table::parked> &senders,
+                           const std::string &key, const channel_end &end);
+  std::size_t queued_bytes(const std::string &key) const;
+  // IO-1b (tee), as async_scheduler's: a delivery that copies (`tee`) once the key took it, or
+  // that doesn't (a copy).
+  int deliver_local(const std::string &path, const value_t &msg, bool tee);
+  detail::channel_table::entry &flow_entry(const std::string &key);
+  bool copy_room(const std::string &key, std::size_t bytes) const;
+  void tee_out(const channel_flow_policy &policy, const value_t &msg);
+  send_gate check_tee_send(detail::channel_table::entry &e, const std::string &key,
+                           std::size_t bytes);
+  bool admit_head(const std::string &key);
+  void admit_tee(const std::string &key);
+  void admit_all_tees();
 
   const process_ptr no_process_; // null: current_process() while none is stepped
 

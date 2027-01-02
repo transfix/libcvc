@@ -1416,7 +1416,8 @@ def scope(principal):
   over TLS. A client dials `grpcs://` and checks the relay's certificate against `ca:` /
   `--relay-ca`, or against gRPC's roots when it names none (`tls_config::client_tls`). `wss://` is
   refused with a pointer to `grpcs://`: the native WebSocket client's TLS stays the conference
-  card it was.
+  card it was. (transfix/libcvc#2093 later gave the native client `wss://`, through libcurl's
+  TLS: ARIADNE.md §9.8.3.)
 
 **As built, the client's `token: oidc` and reconnects** (transfix/libcvc#1132, stacked on S5; ARIADNE.md
 §9.8.3):
@@ -1497,6 +1498,12 @@ so a graphics client never received a published namespace and could not present 
     the origin the program logs.
   - The out-of-scope read is S6's read scope (`echo.private`).
 
+**After S7: the server document's world** (2026-12-19; ARIADNE.md §9.8.12). A program reaches its
+server document's world through `host.entities`, a `pycvc.WorldEntities` that holds the world
+between the relay's steps (ARIADNE_WORLDS.md §18.11). `ServerHarness(document=)` runs that document
+in-process (`pycvc.ServerDocumentRuntime`), and `step_world(n)` steps its world. ctest:
+`arisrvx_entities`.
+
 #### 6.5.9 Operating it
 
 - **Checking before starting.** `arisrvx check main.py` imports the script without serving.
@@ -1510,6 +1517,13 @@ so a graphics client never received a published namespace and could not present 
   - Python's `logging` goes to stderr in the relay's format, which journald collects under
     systemd.
   - Tracebacks from exports and routes are logged on the server and never sent to clients.
+- **The server document's network.** A relay's document reaches no network unless its launcher
+  says so: `--net-allow ORIGIN` (repeatable) and `--net-policy FILE` turn it on for the `--doc`
+  only, as ari's flags do (`net_host.h`). A `data:` source that is a `cvcpkg://` package needs
+  `--net-allow https://cvcpkg.org`; without it the source fails with "the network is off", and a
+  `scene: world: {source: data}` built on it gets no ground. Clients' programs and guests (§6.3)
+  never get the network, whatever the flags. The Python program's own sockets are not covered by
+  them.
 - **Secrets.** Tokens and keys stay in the environment or in files the application reads. The
   tree, the published subtrees and room-call results never carry them. This is the same rule
   `net_host` follows for documents.
@@ -1985,6 +1999,10 @@ back.
 - A slice is charged to the process as that many steps. The drain's pump budget counts those
   steps, not one per pick, so guests can't stretch a drain. That's a small scheduler change, made
   in G1's fifth part (§8.3).
+- A guest's poll, an engine activation's slice and a scheduler's pick end in the same four ways
+  (`cvc/state/state_exec/activation.h`, state-exec-lang's W-1): done, sliced, waiting (with what
+  it waits on) and trapped, with the steps the slice charged. "How a slice ends" in
+  `docs/STATE_EXEC_DEVELOPER_GUIDE.md` has the table.
 
 **Gas.**
 

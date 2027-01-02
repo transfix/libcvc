@@ -15,10 +15,15 @@
 #include <cctype>
 #include <cvc/ariadne/mount_write_gate.h>
 #include <cvc/ariadne/sandbox.h> // kSandboxStateNodeBytes, kSandboxStateNodes
+#include <cvc/ariadne/scene_world.h>    // kPhysicsInputs, kSceneWorldInputs
+#include <cvc/ariadne/world_spawns.h>   // kSpawnInputs
+#include <cvc/ariadne/world_vehicles.h> // kVehicleInputs, kEntityInputs
 #include <cvc/core/app.h>
 #include <cvc/state/state.h>
 #include <cvc/state/state_message.h>
 #include <iterator>
+#include <span>
+#include <string_view>
 #include <utility>
 
 namespace cvc::ariadne {
@@ -56,6 +61,21 @@ bool at_or_below(const std::string &path, const std::string &prefix) {
           path[prefix.size()] == cvc::state::SEPARATOR[0]);
 }
 
+// Whether `id` is `pattern`, where each {name} in the pattern stands for one or more characters
+// (a row's placeholder in a window's id, filled as the row is drawn).
+bool id_matches(std::string_view pattern, std::string_view id) {
+  const std::size_t open = pattern.find('{');
+  const std::size_t close = open == std::string_view::npos ? open : pattern.find('}', open);
+  if (close == std::string_view::npos)
+    return pattern == id;
+  if (id.size() <= open || id.substr(0, open) != pattern.substr(0, open))
+    return false;
+  for (std::size_t n = open + 1; n <= id.size(); ++n)
+    if (id_matches(pattern.substr(close + 1), id.substr(n)))
+      return true;
+  return false;
+}
+
 bool subtree_op(cvc::state_mutation_op op) {
   return op == cvc::state_mutation_op::delete_subtree || op == cvc::state_mutation_op::reset_node;
 }
@@ -88,6 +108,14 @@ const char *op_words(cvc::state_mutation_op op) {
   return "an operation";
 }
 
+// SH17d-11 whether the write is a value on one of the action caps a document asks for itself: that
+// key of its own mount's ariadne.limits, and nothing above or below it.
+bool asks_own_cap(cvc::state_mutation_op op, const std::vector<std::string> &rest) {
+  return op == cvc::state_mutation_op::set_value && rest.size() == 3 && rest[0] == "ariadne" &&
+         rest[1] == "limits" &&
+         std::find(kOwnActionCaps.begin(), kOwnActionCaps.end(), rest[2]) != kOwnActionCaps.end();
+}
+
 std::string join(const std::vector<std::string> &segs, std::size_t n) {
   std::string out;
   for (std::size_t i = 0; i < n && i < segs.size(); ++i)
@@ -104,6 +132,51 @@ MountWriteGate::MountWriteGate(std::string root)
 void MountWriteGate::set_holes(std::vector<Hole> holes) {
   std::lock_guard<std::mutex> l(_mu);
   _holes = std::move(holes);
+}
+
+void MountWriteGate::set_own_windows(std::vector<std::string> windows,
+                                     std::vector<std::string> tabs) {
+  std::lock_guard<std::mutex> l(_mu);
+  _windows = std::move(windows);
+  _tabs = std::move(tabs);
+}
+
+void MountWriteGate::set_datasets(std::vector<std::string> entries) {
+  std::lock_guard<std::mutex> l(_mu);
+  if (entries != _datasets)
+    _datasets = std::move(entries);
+}
+
+void MountWriteGate::set_dataset_outputs(std::vector<std::string> paths) {
+  std::lock_guard<std::mutex> l(_mu);
+  if (paths != _outputs)
+    _outputs = std::move(paths);
+}
+
+std::string MountWriteGate::dataset_refusal(const cvc::state_mutation &m) const {
+  const bool subtree = subtree_op(m.op);
+  const auto owned = [&](const std::string &key, const std::string &what) {
+    if (at_or_below(m.path, key))
+      return "a key the shell owns (its dataset's " + what + ")";
+    if (subtree && at_or_below(key, m.path))
+      return std::string(op_words(m.op)) + " that takes its dataset's " + what + " with it";
+    return std::string();
+  };
+  for (const std::string &entry : _datasets)
+    for (const std::string_view leaf : kDatasetStatusLeaves)
+      if (std::string why =
+              owned(entry + cvc::state::SEPARATOR + std::string(leaf), std::string(leaf));
+          !why.empty())
+        return why;
+  // SH17d-10 an output it holds by reference: the store's, by its name.
+  for (const std::string &path : _outputs) {
+    const std::size_t dot = path.rfind(cvc::state::SEPARATOR);
+    if (std::string why =
+            owned(path, "output " + path.substr(dot == std::string::npos ? 0 : dot + 1));
+        !why.empty())
+      return why;
+  }
+  return std::string();
 }
 
 std::vector<MountWriteGate::Hole> MountWriteGate::holes() const {
@@ -232,16 +305,47 @@ std::string MountWriteGate::refusal(const cvc::state_mutation &m) const {
     return std::string(op_words(m.op)) + " of its mount's root";
   if (!rest.empty()) {
     const std::string &top = rest[0];
-    if (top == "tree" || top == "ariadne" || top == "args" || top == "argv")
+    if (top == "tree" && rest.size() == 3 && m.op == cvc::state_mutation_op::set_value &&
+        (rest[2] == "open" || rest[2] == "tab")) {
+      // SH17d-8 its own window's open, its own tab set's tab: the document's, as in process.
+      std::lock_guard<std::mutex> l(_mu);
+      const std::vector<std::string> &own = rest[2] == "open" ? _windows : _tabs;
+      if (std::none_of(own.begin(), own.end(),
+                       [&](const std::string &id) { return id_matches(id, rest[1]); }))
+        return "a key the shell owns (tree)";
+    } else if (top == "tree" || (top == "ariadne" && !asks_own_cap(m.op, rest)) || top == "args" ||
+               top == "argv") {
       return "a key the shell owns (" + top + ")";
+    }
     if (world_running()) {
-      if (top == "physics" || top == "vehicles" || top == "entities" || top == "spawns")
-        return "a key its world owns (" + top + ")";
-      if (top == "scene" && (rest.size() == 1 ? subtree : rest[1] == "world"))
-        return "a key its world owns (scene.world)";
+      // SH17d-8b a subsystem's keys are its world's while it runs, but for its inputs
+      // (world_inputs.h): a value on one of them is the document's, as in process.
+      const std::span<const std::string> segments(rest);
+      const auto world_owns = [&](std::span<const std::string_view> inputs, std::size_t below,
+                                  const std::string &owner) -> std::string {
+        if (m.op == cvc::state_mutation_op::set_value && rest.size() > below &&
+            world_input_listed(inputs, segments.subspan(below)))
+          return std::string();
+        return "a key its world owns (" + owner + ")";
+      };
+      std::string why;
+      if (top == "physics")
+        why = world_owns(kPhysicsInputs, 1, top);
+      else if (top == "vehicles")
+        why = world_owns(kVehicleInputs, 1, top);
+      else if (top == "entities")
+        why = world_owns(kEntityInputs, 1, top);
+      else if (top == "spawns")
+        why = world_owns(kSpawnInputs, 1, top);
+      else if (top == "scene" && (rest.size() == 1 ? subtree : rest[1] == "world"))
+        why = world_owns(kSceneWorldInputs, 2, "scene.world");
+      if (!why.empty())
+        return why;
     }
   }
   std::lock_guard<std::mutex> l(_mu);
+  if (std::string why = dataset_refusal(m); !why.empty())
+    return why;
   for (const Hole &h : _holes) {
     if (m.path == h.path) {
       if (m.op != cvc::state_mutation_op::set_value)
@@ -262,6 +366,12 @@ std::string MountWriteGate::check_apply(cvc::app &app, const cvc::state_mutation
   std::vector<std::string> rest;
   if (!below_root(m.path, rest))
     return "a write outside its mount";
+  {
+    // SH17d-9 as the shell has its datasets now: one bound since the write was admitted counts.
+    std::lock_guard<std::mutex> l(_mu);
+    if (std::string why = dataset_refusal(m); !why.empty())
+      return why;
+  }
   cvc::state *cur = cvc::state::instance(app).findDescendant(_root);
   // Through the tree as the apply walks it (physical children): a link node on the way is the
   // shell's.

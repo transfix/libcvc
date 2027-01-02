@@ -2786,8 +2786,8 @@ void sim_world_hold(PyObject *handle, PyObject *plant) {
 
 // Select a sim_world's plant: a pycvc.nav_plant (its agents drive the physics world's
 // vehicles), a pycvc.dyn_bike_plant (the dynamic single-track vehicle), a pycvc.dyn_boat_plant
-// (boats), or None for nav's own kinematic bicycle (sim_world::set_plant). The handle keeps the
-// plant alive while it is set.
+// (boats), a pycvc.legged_plant (Go2s in MuJoCo), or None for nav's own kinematic bicycle
+// (sim_world::set_plant). The handle keeps the plant alive while it is set.
 PyObject *nav_sim_world_set_plant(PyObject *handle, PyObject *plant) {
   cvc::nav::sim_world *sw = sim_world_from(handle);
   if (!plant || plant == Py_None) {
@@ -2803,9 +2803,12 @@ PyObject *nav_sim_world_set_plant(PyObject *handle, PyObject *plant) {
     vp = static_cast<cvc::physics::dyn_bike_plant *>(p);
   else if (SWIG_IsOK(SWIG_ConvertPtr(plant, &p, SWIGTYPE_p_cvc__physics__dyn_boat_plant, 0)) && p)
     vp = static_cast<cvc::physics::dyn_boat_plant *>(p);
+  else if (SWIG_IsOK(SWIG_ConvertPtr(plant, &p, SWIGTYPE_p_cvc__physics__legged_plant, 0)) && p)
+    vp = static_cast<cvc::physics::legged_plant *>(p); // pycvc_mujoco.i
   if (!vp)
     throw std::invalid_argument("nav_sim_world_set_plant: expected a pycvc.nav_plant, a "
-                                "pycvc.dyn_bike_plant, a pycvc.dyn_boat_plant or None");
+                                "pycvc.dyn_bike_plant, a pycvc.dyn_boat_plant, a "
+                                "pycvc.legged_plant or None");
   sw->set_plant(vp);
   sim_world_hold(handle, plant);
   Py_RETURN_NONE;
@@ -2814,13 +2817,15 @@ PyObject *nav_sim_world_set_plant(PyObject *handle, PyObject *plant) {
 // The ticks the sim_world has stepped.
 long nav_sim_world_tick(PyObject *handle) { return sim_world_from(handle)->tick(); }
 
-// "kinematic", "jolt" or "dynamic".
+// "kinematic", "jolt", "dynamic" or "legged".
 std::string nav_sim_world_plant_kind(PyObject *handle) {
   switch (sim_world_from(handle)->plant_type()) {
   case cvc::nav::plant_kind::jolt:
     return "jolt";
   case cvc::nav::plant_kind::dynamic:
     return "dynamic";
+  case cvc::nav::plant_kind::legged:
+    return "legged";
   default:
     return "kinematic";
   }

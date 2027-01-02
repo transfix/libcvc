@@ -31,6 +31,7 @@ state_subtree_cursor::level state_subtree_cursor::open(state &n, const std::stri
   {
     boost::mutex::scoped_lock lock(n._mutex);
     value = n._value;
+    type_ = n._valueTypeName;
     l.kids.reserve(n._children.size());
     for (const state::child_map::value_type &kv : n._children)
       if (kv.second)
@@ -115,6 +116,29 @@ bool state_json_writer::step(std::size_t nodes) {
   for (std::size_t n = 0; nodes == 0 || n < nodes; ++n) {
     const state_subtree_cursor::visit v = cursor_.next(path_, value_);
     if (v == state_subtree_cursor::visit::done) {
+      // The typed values' type names, last, laid out as write_json() lays out nested objects.
+      if (!types_.empty()) {
+        out_ += any_ ? ",\n    \"" : "    \"";
+        out_ += kStateJsonTypesKey;
+        out_ += "\": {\n";
+        bool first_type = true;
+        for (const auto &t : types_) {
+          out_ += first_type ? "        \"" : ",\n        \"";
+          first_type = false;
+          append_escaped(out_, t.first);
+          out_ += "\": {\n";
+          bool first = true;
+          for (const std::string &p : t.second) {
+            out_ += first ? "            \"" : ",\n            \"";
+            first = false;
+            append_escaped(out_, p);
+            out_ += "\": \"\"";
+          }
+          out_ += "\n        }";
+        }
+        out_ += "\n    }";
+        any_ = true;
+      }
       if (any_)
         out_ += '\n';
       out_ += "}\n";
@@ -129,6 +153,10 @@ bool state_json_writer::step(std::size_t nodes) {
     append_escaped(out_, value_);
     out_ += '"';
     any_ = true;
+    // Text ("std::string", or no type name) needs no entry: the reader writes text by default.
+    const std::string &type = cursor_.type();
+    if (!value_.empty() && !type.empty() && type != "std::string")
+      types_[type].push_back(path_);
   }
   return false;
 }
@@ -391,12 +419,30 @@ void state_json_reader::scan_scalar(std::string &out) {
   out.assign(doc_.substr(start, pos_ - start));
 }
 
+bool state_json_reader::in_types() const {
+  return !stack_.empty() && !stack_.front().array && stack_.front().key == kStateJsonTypesKey;
+}
+
 void state_json_reader::emit(const std::string &text) {
+  if (in_types()) {
+    // "TYPE": {"PATH": ""}: the first pass keeps PATH's type name; nothing is set.
+    if (!applying_ && stack_.size() == 3 && !stack_[1].array && !stack_[2].array)
+      types_[stack_[2].key] = stack_[1].key;
+    return;
+  }
   if (!applying_ || stack_.empty() || text.empty())
     return;
   const frame &f = stack_.back();
   write_pins pins(pins_); // the node and the hops of a dotted key, held across the write
-  target_->sharedChild(keep_, f.array ? std::string() : f.key, pins.get())->value(text);
+  const state::state_ptr node =
+      target_->sharedChild(keep_, f.array ? std::string() : f.key, pins.get());
+  // A type name applies to a top-level entry, the only ones the writer types.
+  const auto typed =
+      stack_.size() == 1 && !f.array && !types_.empty() ? types_.find(f.key) : types_.end();
+  if (typed != types_.end())
+    node->valueWithType(text, typed->second);
+  else
+    node->value(text);
   ++applied_;
 }
 

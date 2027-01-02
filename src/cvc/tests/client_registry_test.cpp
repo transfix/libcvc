@@ -23,7 +23,9 @@
 #include <cvc/state/state.h>
 #include <cvc/state/state_exec/exceptions.h> // field
 #include <cvc/state/state_link_stats.h>
+#include <filesystem>
 #include <gtest/gtest.h>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -827,4 +829,124 @@ TEST(ClientRegistry, ARenamesNameIsWrittenAtOnce) {
   reg.write_name(app, "nobody"); // no record: nothing
   EXPECT_EQ(value_at(app, conf::room_participant_path("r", "nobody") + ".profile.name"),
             "<absent>");
+}
+
+// Ids and names across a restart (ARISRV_IDENTITY.md 2.10, D9): what saved() holds, and what a
+// registry under the same salt makes of it.
+TEST(ClientRegistry, ARestartUnderTheSameSaltKeepsIdsNamesAndBans) {
+  std::string text, bob_id, eve_id;
+  {
+    reg_t reg(opts());
+    reg_t::refusal why;
+    reg.update({link(1, "bob"), link(2, "eve", "dev-e")}, 1.0, "2026-12-20T10:00:00Z");
+    ASSERT_TRUE(reg.set_username("bob", "Bob", 1.0, why)) << why.message;
+    bob_id = reg.identity_key("bob");
+    eve_id = reg.identity_key("eve");
+    ASSERT_TRUE(reg.ban(eve_id, true));
+    reg.update({link(1, "bob"), link(2, "eve", "dev-e")}, 1.5, "2026-12-20T10:04:00Z");
+    reg.update({}, 2.0, "2026-12-20T10:05:00Z"); // last seen: the last pass they were there
+    text = reg.saved();
+  }
+  EXPECT_EQ(text.rfind(std::string(reg_t::kSavedHeader) + "\n", 0), 0u);
+  EXPECT_NE(text.find(bob_id + "\t2026-12-20T10:00:00Z\t2026-12-20T10:04:00Z\t0\tBob\n"),
+            std::string::npos);
+  EXPECT_EQ(text.find("203.0.113.7"), std::string::npos); // no addresses on disk
+
+  reg_t again(opts());
+  EXPECT_EQ(again.restore(text), 2u);
+  const reg_t::record *saved = again.find(bob_id);
+  ASSERT_NE(saved, nullptr);
+  EXPECT_FALSE(saved->active);
+  EXPECT_EQ(saved->username, "Bob");
+  // The same device, under a new pid as every launch is: its id, name and first seen are back.
+  again.update({link(7, "bob-relaunched")}, 1.0, "2026-12-20T11:00:00Z");
+  EXPECT_EQ(again.identity_key("bob-relaunched"), bob_id);
+  const reg_t::record *rec = again.record_of("bob-relaunched");
+  ASSERT_NE(rec, nullptr);
+  EXPECT_EQ(rec->username, "Bob");
+  EXPECT_EQ(rec->first_seen, "2026-12-20T10:00:00Z");
+  // And the ban: the relay is told to close it.
+  again.update({link(7, "bob-relaunched"), link(8, "eve2", "dev-e")}, 2.0, "2026-12-20T11:00:01Z");
+  const std::vector<reg_t::link_ref> kick = again.take_banned_links();
+  ASSERT_EQ(kick.size(), 1u);
+  EXPECT_EQ(kick[0].connection, 8u);
+}
+
+TEST(ClientRegistry, UnderAnotherSaltNoSavedIdMatches) {
+  reg_t reg(opts());
+  reg_t::refusal why;
+  reg.update({link(1, "bob")}, 1.0, "t1");
+  ASSERT_TRUE(reg.set_username("bob", "Bob", 1.0, why));
+  reg_t::options other = opts();
+  other.salt = "another-salt";
+  reg_t again(other);
+  EXPECT_EQ(again.restore(reg.saved()), 1u);
+  again.update({link(2, "bob")}, 1.0, "t2");
+  EXPECT_NE(again.identity_key("bob"), reg.identity_key("bob"));
+  EXPECT_NE(again.record_of("bob")->username, "Bob");
+}
+
+TEST(ClientRegistry, RestoreSkipsWhatIsNotARecordAndKeepsTheLatestUnderTheCap) {
+  const std::string a = "c" + std::string(31, 'a'), b = "c" + std::string(31, 'b'),
+                    c = "c" + std::string(31, 'c'), d = "c" + std::string(31, 'd');
+  const std::string text = std::string(reg_t::kSavedHeader) + "\n" + a +
+                           "\t2026-01-01T00:00:00Z\t2026-01-01T00:00:00Z\t0\tann\n" +
+                           "cXYZ\t2026-01-02T00:00:00Z\t2026-01-02T00:00:00Z\t0\tbad-id\n" + b +
+                           "\t2026-01-02T00:00:00Z\t2026-01-03T00:00:00Z\t1\tbea\r\n" + c +
+                           "\t2026-01-02T00:00:00Z\t2026-01-04T00:00:00Z\t0\t ca \n" + d +
+                           "\t2026-01-02T00:00:00Z\t2026-01-05T00:00:00Z\t2\tdee\n" + a +
+                           "\t2026-01-01T00:00:00Z\t2026-01-09T00:00:00Z\t0\tann-again\n" + c +
+                           "\t2026-01-02T00:00:00Z\t2026-01-04T00:00:00Z\t0\tcat\n" +
+                           "too\tfew\tfields\n";
+  EXPECT_EQ(reg_t(opts()).restore("cvc-clients/0\n" + text.substr(text.find('\n') + 1)), 0u);
+  // Valid: a (its first line; a repeat is skipped), b, c (its second line: " ca " is not clean).
+  // The cap of 2 leaves out the one seen longest ago, a.
+  reg_t reg(opts(2));
+  EXPECT_EQ(reg.restore(text), 2u);
+  EXPECT_EQ(reg.find(a), nullptr);
+  ASSERT_NE(reg.find(b), nullptr);
+  EXPECT_TRUE(reg.find(b)->banned);
+  ASSERT_NE(reg.find(c), nullptr);
+  EXPECT_EQ(reg.find(c)->username, "cat");
+  // A new client at the cap evicts the restored one gone longest, b, before c.
+  reg.update({link(1, "new")}, 1.0, "t1");
+  EXPECT_EQ(reg.find(b), nullptr);
+  EXPECT_NE(reg.find(c), nullptr);
+}
+
+TEST(ClientRegistry, SavedChangesMoveWithWhatTheFileHolds) {
+  reg_t reg(opts());
+  std::uint64_t at = reg.saved_changes();
+  reg.update({link(1, "bob")}, 1.0, "t1");
+  EXPECT_GT(reg.saved_changes(), at); // a new client
+  at = reg.saved_changes();
+  reg.update({link(1, "bob")}, 2.0, "t2");
+  EXPECT_EQ(reg.saved_changes(), at); // only its last seen moved
+  reg_t::refusal why;
+  ASSERT_TRUE(reg.set_username("bob", "Bob", 2.0, why));
+  EXPECT_GT(reg.saved_changes(), at);
+  at = reg.saved_changes();
+  reg.update({}, 3.0, "t3");
+  EXPECT_GT(reg.saved_changes(), at); // it left
+}
+
+TEST(ClientRegistry, TheSaltFileIsMadeOnceAndKept) {
+  namespace fs = std::filesystem;
+  const fs::path dir =
+      fs::temp_directory_path() / ("cvc-salt-test-" + std::to_string(std::random_device{}()));
+  const std::string path = (dir / "sub" / "salt").string();
+  std::string salt, again, why;
+  ASSERT_TRUE(reg_t::salt_file(path, salt, why)) << why;
+  EXPECT_EQ(salt.size(), 64u);
+  ASSERT_TRUE(reg_t::salt_file(path, again, why)) << why;
+  EXPECT_EQ(again, salt);
+  ASSERT_TRUE(reg_t::write_file(path, "not hex\n"));
+  EXPECT_FALSE(reg_t::salt_file(path, again, why));
+  EXPECT_NE(why.find("no salt"), std::string::npos);
+  // write_file replaces a file that is there.
+  ASSERT_TRUE(reg_t::write_file(path, std::string(40, 'a') + "\n"));
+  ASSERT_TRUE(reg_t::salt_file(path, again, why)) << why;
+  EXPECT_EQ(again, std::string(40, 'a'));
+  std::error_code ec;
+  fs::remove_all(dir, ec);
 }

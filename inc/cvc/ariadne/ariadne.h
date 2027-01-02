@@ -24,11 +24,15 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cvc/ariadne/appearance.h> // UiLook, UiThemeFolders (ARIADNE_THEMES.md section 4)
 #include <cvc/ariadne/input.h> // InputEvent — Runtime::post_input feeds on_key/on_pointer (§4.6)
+#include <cvc/ariadne/input_script.h> // InputScript — a mount's scripted tests (§13)
 #include <cvc/ariadne/keys.h>  // KeyBinding — set_key_bindings
-#include <cvc/ariadne/requires.h> // HostFacts — what this host provides (requires:, has?)
+#include <cvc/ariadne/requires.h>  // HostFacts — what this host provides (requires:, has?)
+#include <cvc/ariadne/test_spec.h> // TestSpec — a mount's tests: (MountState)
 #include <cvc/ariadne/widget.h>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
@@ -105,6 +109,9 @@ struct LaneProcess {
   // document: a relay's client's (server_document.h). `extend` binds over them. Empty: the lane's
   // whole environment.
   std::vector<std::string> allow;
+  // A guest's (ScriptLane::start): it runs no program (ARIADNE_STDIO.md 5.10), so neither it nor a
+  // child it starts has a proc-* verb, and has? says false for them, whatever the document holds.
+  bool no_programs = false;
   // Natives of its own, bound in a scope of their own over the lane's environment (or over
   // `allow`'s names of it). `ictx` is the process's intrinsics context, which lives as long as the
   // process.
@@ -211,9 +218,23 @@ public:
   // focus keys) hands them to post_input instead.
   bool key_capture_pending() const;
   // A gamepad input newly pressed, by its name (controls.h: "A", "RT", "LeftY-", ...): the new
-  // one for the binding whose gamepad Change waits (KeyBinding::pad_path), and nothing otherwise
-  // (a host reads its gamepad for itself). Taken at the next drain(), as a key is.
+  // one for the binding whose gamepad Change waits (KeyBinding::pad_path), taken at the next
+  // drain(), as a key is. Otherwise only the user's input, as a key-down is, for whether an
+  // application may take the focus (ARIADNE_SPEC.md §6.1); a host reads its gamepad for itself.
   void post_pad_press(const std::string &input);
+  // The gamepad in `slot` (from 0, kPadSlots of them) as it reads now, by its inputs' names
+  // (controls.h): a button 1, a trigger 0 to 1, a stick's axis as a whole ("LeftX") -1 to 1. A
+  // host calls it once a frame, before drain(), with {} for no gamepad, and for one the document
+  // must not see now: its window has not the system's focus, or a gamepad Change waits for a
+  // press. They stand until the next call. The next drain() writes those that are not zero, to a
+  // thousandth, as a JSON object ({"A":1,"LeftX":-0.5}) at ariadne.input.pads.<slot>, and slot
+  // 0's at ariadne.input.pad too, in the one scope that takes them now
+  // (docs/roadmap/ARIADNE_CANVAS_CV10.md 5.4): a ticking mount that takes keys now
+  // (ARIADNE_SHELL_SH20.md F7), or the document itself while no application has the focus. Each is
+  // written when it changes, and {} once as its scope stops taking them. A slot out of range is
+  // ignored. Any thread.
+  static constexpr int kPadSlots = 4;
+  void post_pad(int slot, const std::map<std::string, double> &inputs);
 
   // The next tree is a different document (AppRuntime::load): each window's first frame from the
   // next render() on ignores the geometry persisted at tree.<id>.geometry -- the last document's,
@@ -257,6 +278,28 @@ public:
   // Set once after load, before render/drain; it applies to every action + resident.
   void set_channel_policy(std::vector<std::string> declared, std::vector<std::string> global,
                           bool strict, bool quiet);
+  // IO-1 (docs/roadmap/ARIADNE_STDIO.md 5.3): the capacity and full policy of each `channels:`
+  // entry that declares one, by the name the entry gives (`global`: the channel is the app-root
+  // one, which a program names "/<name>"). Each is declared at once to the scheduler that keeps
+  // its channel, the document's group's (a global one's, group 0's), and again at a new group if
+  // the document's placement moves it, so a channel its programs only receive on, or only the
+  // host posts to, holds its policy too; the first policy declared for a key holds. The
+  // document's own channels' state is released first, and again when the Runtime goes. Each call
+  // replaces the list (empty: none); set it once after load, beside set_channel_policy.
+  // `capacity` 0 is the undeclared rule's (1024 messages), `full` "" its drop (ChannelDecl's).
+  // IO-1b: `tee` names the channels that get a copy of each message the channel takes, as the
+  // document's programs name them; each is checked as such a program's send would be, against the
+  // policy set_channel_policy installed (so call that first), whatever its lint mode. The
+  // warnings it gives are for the copies it left out.
+  struct ChannelFlow {
+    std::string name;
+    bool global = false;
+    std::size_t capacity = 0;
+    bool capacity_bytes = false;
+    std::string full;
+    std::vector<std::string> tee;
+  };
+  std::vector<std::string> set_channel_flow(std::vector<ChannelFlow> flows);
 
   // Feed one input event to the runtime — the host calls this each frame for every event from its
   // input source (e.g. cvc::gl::SdlInput), BEFORE drain(), so the event is delivered to the
@@ -267,6 +310,18 @@ public:
   // one with the focus, the pointer to the one whose window it is over (ARIADNE_SHELL.md 4.6). An
   // event the host's UI took (InputEvent::ui) goes only there, never to the document's own.
   void post_input(const InputEvent &ev);
+  // The host's window lost the keyboard focus (ARIADNE_SHELL_SH20.md F6): no focus moves inside
+  // the document, and every key post_input saw go down and not up is let go: the document's on_key:
+  // and the application its press went to receive its release (as post_input posts it), a hold of
+  // Escape ends, and ariadne.input.keys is emptied at the next drain (ARIADNE_CANVAS.md 13.6), as
+  // the gamepads' leaves are (post_pad: until the host posts readings again). Host thread, outside
+  // a pump.
+  void post_focus_lost();
+  // It has the focus again: a gamepad's button counts as the user's input (post_pad_press). A key
+  // down that is not the UI's says so too, for a host that reports only the loss; a gamepad does
+  // not, whatever window has the focus. A window has it until post_focus_lost(). Host thread,
+  // outside a pump.
+  void post_focus_gained();
 
   // A listener of the document's input events and signals besides its on_key:/on_pointer:/
   // on_signal: programs: the scripting engines' hooks, for AppRuntime (script_engine.h). Each
@@ -286,13 +341,16 @@ public:
   // drain() calls `done` with "" for a normal finish, else why it did not finish ("failed: " an
   // uncaught exception and where it was raised, "did not complete: " a limit or a kill). Its
   // ending is reported only to `done`, never as a warning. `ari test` runs a tests: case this way.
-  // Host thread, outside a pump.
-  void run_program(std::string script, std::function<void(const std::string &)> done);
+  // `max_steps`, when given, is its step cap in place of ariadne.limits.action_max_steps (0: none;
+  // a tests: case's own max_steps:). Host thread, outside a pump.
+  void run_program(std::string script, std::function<void(const std::string &)> done,
+                   std::optional<std::uint64_t> max_steps = std::nullopt);
   // The same in the open mounts: entry `as` (docs/roadmap/ARIADNE_SHELL.md 4.2): chrooted to its
   // sub-prefix, with its functions, its budget and what it holds. False, and nothing run, when no
   // entry by that id is open. `ari test --mounted` runs a mounted document's tests: this way.
   bool run_program_in_mount(const std::string &as, std::string script,
-                            std::function<void(const std::string &)> done);
+                            std::function<void(const std::string &)> done,
+                            std::optional<std::uint64_t> max_steps = std::nullopt);
 
   // Start `p` now as a process of the document's program lane on the document's scheduler (its
   // isolated group's, else app.exec_scheduler()), as an action or a resident is: in an environment
@@ -364,6 +422,16 @@ public:
   // scene node's `repeat:` expression is counted with it (AppRuntime hands it to its SceneAdapter).
   // Call it on the thread that renders, between frames.
   int eval_count(const std::string &expr);
+  // A read-lane predicate, as a widget's visible_when: is (§4): whether `expr` is truthy against
+  // the document's prefix, or with `mount` in that open mounts: entry's scope (false when none is
+  // open). A broken expression is false and warns once (take_reactive_warnings). A scripted
+  // input's wait (docs/ARIADNE.md §13) reads it once a frame. Call it on the thread that renders,
+  // between frames.
+  bool eval_predicate(const std::string &expr, const std::string &mount = std::string());
+  // Scripted input (§13): tell the backend which widget each item it draws belongs to
+  // (Backend::begin_widget_id), so a script can click a widget by its `id:`. Off by default; on,
+  // each widget with an id: costs a bracket per frame.
+  void set_widget_ids(bool on);
 
   // Run every queued action event's handler, then clear the queue. Call once per
   // frame in the host loop, BEFORE your sim tick and OUTSIDE render().
@@ -454,6 +522,18 @@ public:
   // degraded fail-safe. Not part of render()'s hot path beyond a moved-out vector.
   std::vector<std::string> take_reactive_warnings();
 
+  // ---- a program's print (the ariadne-stdio design, IO-Q10) ----
+  // Where a program's print goes. Off, the default: to stdout, as the builtin writes it (escaped
+  // on a terminal, cvc::state_exec::print_to_stdout). On: to this Runtime's print queue, which
+  // keeps the newest kPrintLines lines and counts those it drops, for take_print_lines(). Every
+  // program's env binds its `print` to it, and that reads the switch at each call, so a resident
+  // already running follows a change. Any thread, as print is.
+  static constexpr std::size_t kPrintLines = 1000;
+  void set_print_capture(bool on);
+  // The lines queued since the last call, oldest first, and in `dropped` (when given) how many
+  // the bound pushed out since then. Any thread.
+  std::vector<std::string> take_print_lines(std::size_t *dropped = nullptr);
+
   // ---- what this host provides (requires:, has?; cvc/ariadne/requires.h) ----
   // Whether a program could call `name` here: it resolves in the env this Runtime's programs run
   // in (the builtins, the stdlib, the state intrinsics and every register_action_intrinsics
@@ -477,23 +557,57 @@ public:
   // called, so a host asks before it draws the frame (AppRuntime tells its SceneAdapter, which
   // stops drawing a main view nothing would see).
   bool main_window_shows_scene();
+
+  // ---- the look (docs/roadmap/ARIADNE_THEMES.md section 4) ----
+  // The system's mode as the host can tell it (4.4): "dark", "light", or "" when it cannot.
+  // Mirrored to ariadne.appearance.system; under mode: system the look follows it.
+  void set_system_appearance(const std::string &mode);
+  // The host's --appearance: `default`, an installed theme's id, or a theme document's absolute
+  // path or URI, drawn this run in place of the user's theme and without their overrides; their
+  // settings are left as they are. "" (the default) draws theirs.
+  void set_appearance_override(const std::string &theme);
+  // Where the theme catalogue is read from; default_ui_theme_folders() until this is called.
+  // Read again at the next frame that needs it.
+  void set_ui_theme_folders(UiThemeFolders folders);
+  // Read the catalogue again at the next frame: a theme was installed or removed (7.3).
+  void refresh_ui_themes();
+  // The look last resolved and handed to the backend (Backend::apply_ui_look); `default`'s dark
+  // variant before the first frame.
+  UiLook ui_look() const;
   // docs/roadmap/ARIADNE_SHELL.md 4.4 (SH6): the front application, the one the document's front:
   // key names, as its sub-prefix, while it is open and has a scene this host can show (gl.scene);
   // "" otherwise. AppRuntime has its scene adapter draw that scene in the main view
   // (SceneAdapter::show_front) and marks it there (<sub>.ariadne.scene is "main").
   std::string front_scope() const;
   // ... while the host draws it in the main view (its <sub>.ariadne.scene is "main"): the main
-  // window then draws nothing (ariadne.main_window.shows is "front"), keys and the pointer over the
-  // main view go to it, and Escape held for a second sends it back to its window.
+  // window then draws nothing (ariadne.main_window.shows is "front"), the pointer over the main
+  // view goes to it, keys too while the main view has the focus for it (ARIADNE_SHELL_SH20.md, spec
+  // §6.1), and Escape held for a second sends it back to its window.
   std::string front_scene() const;
+  // ARIADNE_SHELL_SH20.md, spec §6.1 the keyboard focus: the focused application's sub-prefix (""
+  // for the document: its own windows, the reader's prompts, the main view with nothing in front
+  // or with no application); whether the focus is on the main view; whether `scope` is in the
+  // focused application (for the document: not in any mounted one). Host thread.
+  std::string focus() const;
+  bool focus_on_main() const;
+  bool has_focus(const std::string &scope) const;
+  // F7: whether the main view's camera takes keys now: the main view has the focus, for the
+  // application it shows (or the document, with none), and no modal prompt shows. Computed once a
+  // frame; safe to read from any thread (a VTK observer's).
+  bool main_view_has_keys() const;
   // Whether that adapter's renderer runs the GLSL a document gives its scene (the gl.scene.shaders
   // capability; SceneAdapter::runs_shaders). AppRuntime sets it with set_scene_capable().
   void set_scene_shaders(bool on);
   // Whether this runtime runs a relay's server document (the relay capability). ServerDocument
   // sets it.
   void set_relay_document(bool on);
+  // Whether a mounted application's own saved: keys are kept across runs here (the saved.mounted
+  // capability, transfix/libcvc#2030). AppRuntime sets it as it loads a document: true while it
+  // keeps that document's settings (a store, and a saved: block it could read).
+  void set_saved_mounted(bool on);
   // The facts the capability tokens read: the backend's Capabilities (all false without a
-  // backend), set_scene_capable(), set_scene_shaders() and set_relay_document().
+  // backend), set_scene_capable(), set_scene_shaders(), set_relay_document() and
+  // set_saved_mounted().
   HostFacts host_facts() const;
   // What (has? "name") answers: a capability token that holds here, a function a program can
   // call (has_function), or a registered widget type. Programs and reactive expressions both have
@@ -608,7 +722,11 @@ public:
     std::uint64_t holds = 0;
     std::vector<std::string> grants;
     std::vector<std::string> net_origins;
-    std::vector<std::pair<std::string, std::string>> tests;
+    std::vector<TestSpec> tests;
+    std::map<std::string, InputScript> test_inputs; // its tests: written as input steps (§13)
+    // What its load warned, each also posted to the feed (§5.24), but for the notes that an
+    // optional requires: entry is not on this host (is_optional_requirement_warning): those only
+    // here.
     std::vector<std::string> warnings;
   };
   std::vector<MountState> mounts() const;
@@ -643,6 +761,9 @@ public:
     // The keys its settings pages bind or edit (4.14: a widget's bind:, a page's root:), under
     // its scope. Empty before its document is loaded.
     std::vector<std::string> pages;
+    // Its document's own saved: keys (transfix/libcvc#2030), under its scope. Empty before its
+    // document is loaded, and for one that keeps none.
+    std::vector<std::string> saved;
     // Set in the call made after its state: seeds are written, just before its init: runs (the
     // first time it opens in a run): what it kept goes over the seeds.
     bool seeded = false;
@@ -652,8 +773,8 @@ public:
   std::vector<KeptApp> kept_apps() const;
   // Called on the host thread as each mounts: entry opens (a reopen too), before its answers are
   // read and its document is loaded; and, the first time it opens in a run, again after its state:
-  // seeds and before its init: (`seeded`). AppRuntime writes what it kept for the application back
-  // here. None by default.
+  // seeds and before its init: (`seeded`; also for one with neither, when it has saved: keys).
+  // AppRuntime writes what it kept for the application back here. None by default.
   void set_app_opening(std::function<void(const KeptApp &)> fn);
   // docs/roadmap/ARIADNE_SHELL.md 4.14: `value` at `key` (a full state path) is the user's own, as
   // a text field's committed edit is; AppRuntime says so of what the saved settings (SH16) bring
@@ -765,8 +886,11 @@ bool run_init(cvc::app &app, const std::string &prefix, const std::string &scrip
 // Write a `state:` block's seeds (LoadResult::state_seeds, a mount's Widget::state_seeds; §5.3),
 // each at resolve_bind(prefix, path), in order: the same keys an init: `(state-set path value)`
 // would write. Call it just before run_init, so init: reads the seeds and may override them, and
-// like init's they win over a widget's def:.
-void seed_state(cvc::app &app, const std::string &prefix, const StateSeeds &seeds);
+// like init's they win over a widget's def:. `nested`: the seeds are a load: fragment's or a
+// mounts: entry's, whose /ariadne.limits.action_max_* is written in its own scope, not at the root
+// (§7.5).
+void seed_state(cvc::app &app, const std::string &prefix, const StateSeeds &seeds,
+                bool nested = false);
 
 // ---------------------------------------------------------------------------
 // Host-contributed state_exec intrinsics for the PROGRAM lanes (init: and a program `on:` action).

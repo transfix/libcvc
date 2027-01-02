@@ -20,6 +20,10 @@
 //   capsule (a GL host's: pycvc_gl.AriRuntime.app_runtime_capsule()). It lists, spawns and
 //   removes them, sets their intents (set_intent: a steer and acceleration, a force), and places
 //   the `pose` entities an outside simulation runs (set_pose, set_poses: no plant integrates them).
+// - pycvc.ServerDocumentRuntime(app, room): a relay's server document (arisrv --doc,
+//   cvc::ariadne::ServerDocument) run in this process as the relay runs it, its world in a holon:
+//   pycvc.ariadne.testing.ServerHarness(document=) runs a service's server document with it, so
+//   the program's host.entities reaches that document's world as it does in arisrvx.
 //
 // The GIL: frame()/step()/load()/run_program's drain and wait_idle() release it, so a Python
 // function the document calls (which takes it back) and an async function on a pool thread run.
@@ -27,6 +31,7 @@
 %{
 #include <cvc/ariadne/app_runtime.h>
 #include <cvc/ariadne/holon.h> // world_tick: the local holon (OW7h)
+#include <cvc/ariadne/server_document.h> // ServerDocumentRuntime: a relay's document, here
 #include <cvc/ariadne/world_trace.h> // OW7j: the entities' verbs recorded, a world trace
 #include <cvc/ariadne/world_vehicles.h>
 #include <cvc/core/input_trace.h>
@@ -97,7 +102,9 @@ host_function make_host_function(const std::string &name, PyObject *fn, bool is_
 // on the thread that drains the runtime (a frame hook, a host function); set_intent(), intent(),
 // clear_intent(), set_pose(), set_poses() and pose() from any thread while the document is loaded.
 // Each call holds the world (AppRuntime::lock_world) while it reaches it, so a holon's thread
-// (set_world_thread) steps it between calls, never during one (OW7h).
+// (set_world_thread) steps it between calls, never during one (OW7h). A server document's world,
+// which arisrv's holon steps on the relay's thread, is held the same way (set_world_hold): there
+// arisrvx's program calls them all from its script thread (pycvc.ariadne's host.entities).
 // Without a world with vehicles, list() is empty and the rest return False / 0 / None.
 class WorldEntities {
 public:
@@ -773,10 +780,11 @@ public:
   }
 
 private:
-  // The world held while a call reaches it (OW7h): its holon's thread steps it otherwise. The GIL
-  // goes while it waits, so a frame that holds the world and calls into Python goes on.
+  // The world held while a call reaches it (OW7h): its holon's thread steps it otherwise, or the
+  // host that steps it itself (arisrv's relay thread, AppRuntime::set_world_hold). The GIL goes
+  // while it waits, so a frame that holds the world and calls into Python goes on.
   cvc::ariadne::world_worker::frame_lock hold() const {
-    if (!rt_->running_worker())
+    if (!rt_->world_held())
       return {};
     pycvc::gil_release nogil;
     return rt_->lock_world();
@@ -1204,6 +1212,47 @@ private:
   std::unique_ptr<cvc::ariadne::world_replay> r_;
 };
 
+// A relay's server document, run here as arisrv runs it (ServerDocument): read() its server:
+// block, load() it, then step() it once per room step. Its world runs in a holon on the thread
+// that steps it (AppRuntime::world_holon::frame), so a WorldEntities over runtime_capsule() holds
+// it between steps from any thread, as arisrvx's Python holds the relay's. step_world(n) runs it
+// exactly n quanta, its clock paused, then one step at the clock's tick: a test's deterministic
+// room step.
+class ServerDocumentRuntime {
+public:
+  ServerDocumentRuntime(std::shared_ptr<cvc::app> app, const std::string &room)
+      : app_(std::move(app)) {
+    if (!app_)
+      throw std::invalid_argument("pycvc.ServerDocumentRuntime: no app");
+    doc_ = std::make_unique<cvc::ariadne::ServerDocument>(*app_, room);
+    doc_->runtime().set_world_holon(cvc::ariadne::AppRuntime::world_holon::frame);
+  }
+  // "" or what is wrong with `path` (it does not parse, or its server: block is bad).
+  std::string read(const std::string &path) { return doc_->read(path); }
+  std::vector<std::string> load(const std::string &path) { return doc_->load(path); }
+  void step(unsigned long long tick, double seconds) { doc_->step(tick, seconds); }
+  void step_world(unsigned long long n = 1) {
+    doc_->runtime().pause_world(true);
+    doc_->runtime().step_world(n);
+    const cvc::world_clock &c = app_->world_clock();
+    doc_->step(c.tick(), c.t()); // its drain takes the n steps
+  }
+  unsigned long long tick() const { return app_->world_clock().tick(); }
+  std::string prefix() const { return doc_->prefix(); }
+  std::vector<std::string> publish() const { return doc_->block().publish; }
+  bool should_close() const { return doc_->should_close(); }
+  int exit_code() const { return doc_->exit_code(); }
+  // The document's AppRuntime, as _arihost.runtime() lends arisrvx's: for pycvc.world_entities.
+  // It lives as long as this object.
+  PyObject *runtime_capsule() {
+    return PyCapsule_New(&doc_->runtime(), "cvc.ariadne.AppRuntime", nullptr);
+  }
+
+private:
+  std::shared_ptr<cvc::app> app_;
+  std::unique_ptr<cvc::ariadne::ServerDocument> doc_;
+};
+
 // An AriApp over the AppRuntime in a "cvc.ariadne.AppRuntime" capsule (a scripting host's,
 // _arihost.runtime()), not owning it.
 AriApp *ari_app_attach(std::shared_ptr<cvc::app> app, PyObject *runtime) {
@@ -1239,6 +1288,10 @@ PYCVC_ARIADNE_NOGIL(pycvc::AriApp::load)
 PYCVC_ARIADNE_NOGIL(pycvc::AriApp::wait_idle)
 PYCVC_ARIADNE_NOGIL(pycvc::AriApp::wait_world)
 PYCVC_ARIADNE_NOGIL(pycvc::AriApp::~AriApp)
+PYCVC_ARIADNE_NOGIL(pycvc::ServerDocumentRuntime::load)
+PYCVC_ARIADNE_NOGIL(pycvc::ServerDocumentRuntime::step)
+PYCVC_ARIADNE_NOGIL(pycvc::ServerDocumentRuntime::step_world)
+PYCVC_ARIADNE_NOGIL(pycvc::ServerDocumentRuntime::~ServerDocumentRuntime)
 
 %feature("kwargs") pycvc::make_host_function;
 %rename(host_function) pycvc::make_host_function;
@@ -1405,5 +1458,20 @@ public:
   std::size_t loads() const;
   std::string state_hash();
   PyObject *result() const;
+};
+class ServerDocumentRuntime {
+public:
+  ServerDocumentRuntime(std::shared_ptr<cvc::app> app, const std::string &room);
+  ~ServerDocumentRuntime();
+  std::string read(const std::string &path);
+  std::vector<std::string> load(const std::string &path);
+  void step(unsigned long long tick, double seconds);
+  void step_world(unsigned long long n = 1);
+  unsigned long long tick() const;
+  std::string prefix() const;
+  std::vector<std::string> publish() const;
+  bool should_close() const;
+  int exit_code() const;
+  PyObject *runtime_capsule();
 };
 } // namespace pycvc

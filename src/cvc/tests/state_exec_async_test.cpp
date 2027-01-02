@@ -3525,3 +3525,70 @@ TEST(Slices, SL18_MessageLimitsStayExact) {
     EXPECT_EQ(w.sched.pending_message_count("sl18.ch"), 5u) << "messages sent past the limit";
   }
 }
+
+// SL-19 (W-1, cvc/state/state_exec/activation.h): a pick records how its process ended its step or
+// run, as an engine's slice and a guest's poll say it: sliced while it has more to do, waiting with
+// what it waits on, done, trapped. Its steps are what the pick charged, a run's whole length. The
+// record changes nothing: the steps a script takes are SL01's.
+TEST(Slices, SL19_APickSaysHowItsProcessEnded) {
+  // Step `pid`'s scheduler until a pick of it ends other than sliced: that pick's result.
+  const auto until_it_stops = [](async_scheduler &sched, int pid) {
+    for (int i = 0; i < 100000 && sched.sync_step(); ++i)
+      if (sched.last_poll_pid() == pid && sched.last_poll().state != poll_state::sliced)
+        return sched.last_poll();
+    return poll_result{};
+  };
+  {
+    async_scheduler sched;
+    EXPECT_EQ(sched.last_poll_pid(), -1) << "no pick yet";
+    const int pid =
+        sched.execute(std::string("(begin (set i 0) (while (< i 50) (set i (+ i 1))) i)"));
+    ASSERT_EQ(sched.sync_step(), 1);
+    EXPECT_EQ(sched.last_poll_pid(), pid);
+    EXPECT_EQ(sched.last_poll().state, poll_state::sliced);
+    EXPECT_EQ(sched.last_poll().wait, poll_wait::none);
+    EXPECT_EQ(sched.last_poll().steps, 1u);
+    const poll_result end = until_it_stops(sched, pid);
+    EXPECT_EQ(end.state, poll_state::done);
+    EXPECT_EQ(end.wait, poll_wait::none);
+    EXPECT_EQ(sched.sync_step(), 0);
+    EXPECT_EQ(sched.last_poll_pid(), -1) << "a pick that found nothing to run is no one's";
+  }
+  {
+    async_scheduler sched;
+    const int pid = sched.execute(std::string("(begin (set i 0) (sl19-nope i))"));
+    EXPECT_EQ(until_it_stops(sched, pid).state, poll_state::trapped) << "failed";
+  }
+  {
+    async_scheduler sched;
+    execute_options opts;
+    opts.max_steps = 20;
+    const int pid = sched.execute(std::string("(begin (set i 0) (while t (set i (+ i 1))))"), opts);
+    EXPECT_EQ(until_it_stops(sched, pid).state, poll_state::trapped) << "killed by its step cap";
+  }
+  const auto waits = [&](const std::string &code) {
+    slice_world w; // with the intrinsics: msg-recv, sleep, await
+    const int pid = w.submit(code);
+    const poll_result r = until_it_stops(w.sched, pid);
+    EXPECT_EQ(r.state, poll_state::waiting) << code;
+    return r.wait;
+  };
+  EXPECT_EQ(waits(R"((begin (msg-recv "sl19.in") 1))"), poll_wait::message);
+  EXPECT_EQ(waits("(begin (sleep 5) 1)"), poll_wait::timer);
+  EXPECT_EQ(waits("(begin (await #f) 1)"), poll_wait::frame);
+  {
+    // A run's pick charges the run: slice 64 on steps alone, a budget of 64.
+    async_scheduler sched;
+    sched.set_slice(64, kStepsAlone);
+    const int pid =
+        sched.execute(std::string("(begin (set i 0) (while (< i 1000) (set i (+ i 1))) i)"));
+    sched.sync_run(64);
+    EXPECT_EQ(sched.last_poll_pid(), pid);
+    EXPECT_EQ(sched.last_poll().state, poll_state::sliced);
+    EXPECT_EQ(sched.last_poll().steps, 64u);
+  }
+  static_assert(is_final(poll_state::done) && is_final(poll_state::trapped));
+  static_assert(!is_final(poll_state::sliced) && !is_final(poll_state::waiting));
+  EXPECT_STREQ(to_string(poll_state::waiting), "waiting");
+  EXPECT_STREQ(to_string(poll_wait::message), "message");
+}

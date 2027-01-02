@@ -163,7 +163,7 @@ sum
 (sleep 0.5)
 (while #t (begin (if (> (msg-pending "work.queue") 0) (begin (set job (msg-recv "work.queue")) (process-job job)) (sleep 0.1))))
 @@@ script docs/STATE_EXEC_DEVELOPER_GUIDE.md:756
-(begin (set results (list)) (set done nil) (while (not done) (begin (set m (msg-recv "tasks.input")) (set payload (get-attr m "payload")) (if (= payload "stop") (set done #t) (set results (append results (list payload)))))) results)
+(begin (set results (list)) (set done #f) (while (not done) (begin (set m (msg-recv "tasks.input")) (set payload (get-attr m "payload")) (if (= payload "stop") (set done #t) (set results (append results (list payload)))))) results)
 @@@ script docs/STATE_EXEC_DEVELOPER_GUIDE.md:1183
 (begin (set my-pid (self-pid)) (state-set (str-concat "__migrate_request." (str my-pid)) "target-node-B") my-pid)
 @@@ script docs/STATE_EXEC_DEVELOPER_GUIDE.md:1308
@@ -228,7 +228,7 @@ sum
 @@@ script docs/STATE_EXEC_DEVELOPER_GUIDE.md:1496
 (msg-recv "work.queue")
 @@@ script docs/STATE_EXEC_DEVELOPER_GUIDE.md:1526
-(set done nil)
+(set done #f)
 (for i (range 10) (if done nil (for j (range 10) (if (= j 3) (begin (set done #t) (break nil)) nil))))
 @@@ script docs/STREAMING.md:107
 (set cam (stream-open (dict "id" "cam0" "codec" "rgba8" "w" 1280 "h" 720)))
@@ -268,7 +268,7 @@ sum
 (geom-write "tet-mesh" "/path/to/output.off")
 @@@ script docs/roadmap/DSL-GEOMETRY-VOLUME-ROADMAP.md:288
 (iso "brain-vol" 128.0 "brain-surf" (dict "method" "fastcontouring" "improve" #t "compute-normals" #t))
-(sdf "brain-surf" "brain-sdf" (dict "dim" (list 256 256 256) "flip-normals" nil))
+(sdf "brain-surf" "brain-sdf" (dict "dim" (list 256 256 256) "flip-normals" #f))
 @@@ script docs/roadmap/DSL-GEOMETRY-VOLUME-ROADMAP.md:307
 (defun process-brain (input-file output-dir) (begin (vol-read "raw" input-file) (print (str "Loaded: " (vol-dims "raw"))) (vol-normalize "raw" "norm") (vol-clip "norm" 0.1 0.9 "clipped") (iso "clipped" 0.5 "surface" (dict "method" "fastcontouring" "improve" #t "compute-normals" #t)) (print (str "Surface: " (geom-num-tris "surface") " tris")) (tet "clipped" 0.5 "tet-mesh" (dict "improve" #t)) (print (str "Tet mesh: " (geom-num-tets "tet-mesh") " tets")) (geom-write "surface" (str output-dir "/brain-surface.off")) (geom-write "tet-mesh" (str output-dir "/brain-tet.off")) (dict "tris" (geom-num-tris "surface") "tets" (geom-num-tets "tet-mesh"))))
 (process-brain "/data/brain.rawiv" "/output")
@@ -278,7 +278,7 @@ sum
 (defun distribute-pipeline (files) (for f files (begin (state-set (str "jobs." f ".status") "pending") (state-set (str "jobs." f ".input") f) (msg-send "work-queue" f))))
 (defun worker () (while #t (set job (msg-recv "work-queue")) (state-set (str "jobs." job ".status") "running") (process-brain (state-get (str "jobs." job ".input")) "/output") (state-set (str "jobs." job ".status") "done")))
 @@@ script docs/roadmap/STATE_BINARY_STREAMING.md:220
-(define s (stream-open |{:kind| "video_raw" :codec "rgba8" :w 1920 :h 1080 |}|))
+(define s (stream-open (:kind "video_raw" :codec "rgba8" :w 1920 :h 1080)))
 (stream-info s)
 (gl-bind-stream node s)
 (msg-recv "stream.evt")
@@ -651,7 +651,7 @@ sum
 @@@ script src/cvc/tests/state_exec_bench_test.cpp:179
 (begin (set lst (list)) (set i 0) (while (< i 500) (begin (set lst (append lst (list i))) (set i (+ i 1)))) lst)
 @@@ script src/cvc/tests/state_exec_bench_test.cpp:253
-(begin (defun even? (n) (if (= n 0) #t (odd? (- n 1)))) (defun odd? (n) (if (= n 0) nil (even? (- n 1)))) (even? 200))
+(begin (defun even? (n) (if (= n 0) #t (odd? (- n 1)))) (defun odd? (n) (if (= n 0) #f (even? (- n 1)))) (even? 200))
 @@@ script src/cvc/tests/state_exec_codec_test.cpp:297
 (begin (set sum 0) (set i 0) (while (< i 100) (begin (set sum (+ sum i)) (set i (+ i 1)))) sum)
 @@@ script src/cvc/tests/state_exec_codec_test.cpp:320

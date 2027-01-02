@@ -25,6 +25,7 @@
 #include <cvc/ariadne/script_engine.h> // a scripting host's engines: their blocks and lanes
 #include <cvc/ariadne/uri.h>           // register_cvc_uri_handler
 #include <cvc/ariadne/uri_http_cache.h> // clear_http_cache (http_cache.clear)
+#include <cvc/ariadne/web_loading.h>    // report_loading: a page's loading screen
 #include <cvc/ariadne/world_rules.h>    // the world: block's vehicles
 #include <cvc/ariadne/world_vehicles.h> // resolve_vehicle_looks
 #include <cvc/core/app.h>
@@ -43,6 +44,7 @@
 #include <cvc/state/state_exec/types.h>           // value_t
 #include <deque>
 #include <filesystem>
+#include <fstream>
 #include <iterator>
 #include <map>
 #include <memory>
@@ -71,6 +73,7 @@ struct AppRuntime::Kept {
   std::string written;            // the text last read or written
   std::chrono::steady_clock::time_point at{}; // when it was last looked at
   std::string error;                          // the last write error posted (each once)
+  std::set<std::string> too_large; // #2030 the applications whose own leaves passed kSavedAppMax
 };
 
 // ARIADNE_SHELL.md 4.12 (SH13) a link being fetched on a thread of its own, and what came back.
@@ -122,6 +125,25 @@ void AppRuntime::step_world(std::uint64_t n) {
 void AppRuntime::pause_world(bool paused) {
   if (!pausedKey_.empty())
     write<long long>(app_, pausedKey_, paused ? 1 : 0);
+}
+
+bool AppRuntime::restart_world_at(double hz) {
+  if (!cvc::sim_rate_valid(hz))
+    return false;
+  const double quantum = cvc::sim_quantum(hz);
+  cvc::world_clock &clock = app_.world_clock();
+  clock.configure(cvc::sim_clock_config(clock.current_config().scale, quantum));
+  std::vector<std::string> warns;
+  bool rebuilt = false;
+  if (world_) {
+    world_->restart(&warns, quantum);
+    rebuilt = true;
+  }
+  for (std::string &w : warns)
+    pendingWarnings_.push_back(std::move(w));
+  if (!restartsKey_.empty())
+    write<long long>(app_, restartsKey_, read_or<long long>(app_, restartsKey_, 0) + 1);
+  return rebuilt;
 }
 
 bool AppRuntime::restart_world() {
@@ -1111,6 +1133,7 @@ void AppRuntime::ensure_intrinsics() {
               }
               return se::value_t(true);
             });
+        se::builtins::mark_path_args(env, "data-save", 1); // PATH: @a.b is the path
         se::builtins::register_fn(
             env, "data-save-files",
             [app, text, name, entry, writable,
@@ -1253,8 +1276,9 @@ struct ScannedProgram {
 
 // ARIADNE_SHELL.md 4.5 what of a grant token a requires: entry asks for is not granted: to the
 // module `mount` (its grants, or the defaults on a wrapper built without them), or with no mount
-// to the outermost document, which alone holds every delegate.* and extend.* token and
-// net.origin. "" when all of it is; else the token, and for net.origin the origins not granted.
+// to the outermost document, which alone holds every delegate.* and extend.* token, net.origin
+// and proc.run. "" when all of it is; else the token, and for net.origin the origins not granted,
+// for proc.run the programs (ARIADNE_STDIO.md 5.10).
 std::string grant_missing(const HostRequirement &req, const Widget *mount) {
   if (!mount)
     return held_alone(req.name) ? std::string() : req.name;
@@ -1274,6 +1298,18 @@ std::string grant_missing(const HostRequirement &req, const Widget *mount) {
         missing += " " + o + " (" + bad + ")";
       else if (std::find(g.net_origins.begin(), g.net_origins.end(), p) == g.net_origins.end())
         missing += " " + p;
+    }
+    return missing.empty() ? std::string() : req.name + missing;
+  }
+  if (req.name == "proc.run") { // what hold_grants refused it, of what it asked for
+    if (req.optional)
+      return {};
+    std::string missing;
+    for (const std::string &r : g.refused) {
+      if (r == "proc.run")
+        return req.name;
+      if (r.rfind("proc.run ", 0) == 0)
+        missing += r.substr(8); // " <entry>"
     }
     return missing.empty() ? std::string() : req.name + missing;
   }
@@ -1313,8 +1349,7 @@ struct RequirementScan {
       if (rt.has(req.name))
         continue;
       if (req.optional)
-        warnings.push_back("optional requirement " + describe_requirement(req.name) + of +
-                           " is not available on this host");
+        warnings.push_back(optional_requirement_warning(describe_requirement(req.name) + of));
       else
         missing.push_back(describe_requirement(req.name) + of);
     }
@@ -1388,9 +1423,16 @@ void check_host_requirements(cvc::app &app, const Runtime &rt, LoadResult &lr) {
       programs.push_back({where, *script, own, declared});
   // The tests: block only where it runs (§13): every other host skips it, a relay included, whose
   // rules' tests run in a client (ACV-9: 4.0.19 logged a line at start for each verb they called).
-  if (test_run(app))
-    for (const auto &[name, script] : lr.tests)
-      programs.push_back({"test '" + name + "'", script, own, declared});
+  if (test_run(app)) {
+    for (const TestSpec &t : lr.tests)
+      if (!t.program.empty()) // a scripted case's programs are its run: steps (§13)
+        programs.push_back({"test '" + t.name + "'", t.program, own, declared});
+    for (const auto &[name, input] : lr.test_inputs)
+      for (std::size_t i = 0; i < input.steps.size(); ++i)
+        if (input.steps[i].kind == InputStep::Kind::Run)
+          programs.push_back({"test '" + name + "' step " + std::to_string(i + 1),
+                              input.steps[i].source, own, declared});
+  }
   collect_programs(lr.root, nullptr, declared, reqs, programs); // and checks the modules' requires:
   for (std::string &w : reqs.warnings)
     lr.warnings.push_back(std::move(w));
@@ -1733,11 +1775,16 @@ bool AppRuntime::has_args_block() const { return hasArgsBlock_; }
 
 bool AppRuntime::init_failed() const { return initFailed_; }
 
-const std::vector<std::pair<std::string, std::string>> &AppRuntime::tests() const { return tests_; }
+const std::vector<TestSpec> &AppRuntime::tests() const { return tests_; }
+const std::map<std::string, InputScript> &AppRuntime::test_inputs() const { return test_inputs_; }
 
 std::vector<std::string> AppRuntime::load(const std::string &requested) {
   // init_failed() is this load's, not the last one's.
   initFailed_ = false;
+  // A browser page's loading screen says what the load is doing (report_loading), here and as the
+  // scene is built.
+  const loading_scope loading(app_);
+  report_loading(app_, "Reading " + std::filesystem::path(requested).filename().string() + "...");
   register_cvc_uri_handler(app_, componentPaths_); // BEFORE load (cvc:// import resolver)
   // A document named by its cvc:// URI (`arigl run cvc://components/shell.ari`, the browser
   // page's ?src=cvc://...): the file the component search list finds, loaded as itself.
@@ -1750,6 +1797,10 @@ std::vector<std::string> AppRuntime::load(const std::string &requested) {
                                (found.error.empty() ? "no such document" : found.error));
     path = found.canonical;
   }
+  // docs/roadmap/ARIADNE_THEMES.md 3.1 (Q15) a theme document opened on its own: the appearance
+  // gallery, drawn in it for this run. Nothing of the theme's is mounted, and nothing is saved.
+  if (const std::string gallery = theme_gallery_for(path); !gallery.empty())
+    path = gallery;
   LoadResult lr = load_file(app_, path);
   if (!lr.ok)
     throw std::runtime_error(lr.error.empty() ? ("AppRuntime.load: failed to load " + path)
@@ -1826,6 +1877,8 @@ std::vector<std::string> AppRuntime::load(const std::string &requested) {
   seed_state(app_, prefix_, lr.state_seeds);
   // ARIADNE_SHELL.md 4.13 what it kept from an earlier run, over its seeds, before init: reads it.
   restore_settings(lr, path, new_document);
+  // ... and whether its applications' own saved: keys will be kept too (#2030: saved.mounted).
+  rt_.set_saved_mounted(kept_ && kept_->store && kept_->active);
 
   std::vector<std::string> initErrors;
   // §init: seeds win over widget defaults. It runs with the document's functions (§6.6) and the
@@ -1851,8 +1904,15 @@ std::vector<std::string> AppRuntime::load(const std::string &requested) {
     }
     rt_.set_channel_policy(declared, global, lr.lint.channels == LintConfig::Mode::Strict,
                            lr.lint.quiet);
+    std::vector<Runtime::ChannelFlow> flows; // IO-1: capacity: and full:; IO-1b tee:
+    for (const ChannelDecl &c : lr.channels)
+      if (c.has_flow())
+        flows.push_back({c.name, c.global, c.capacity, c.capacity_bytes, c.full, c.tee});
+    for (std::string &w : rt_.set_channel_flow(std::move(flows))) // a copy left out, named
+      lr.warnings.push_back(std::move(w));
   } else {
     rt_.set_channel_policy({}, {}, false, false); // a previous document's must not carry over
+    rt_.set_channel_flow({});
   }
 
   // An empty stage for this document: the last one's scene goes, whether this is a hot reload of
@@ -1897,6 +1957,7 @@ std::vector<std::string> AppRuntime::load(const std::string &requested) {
       lr.scene.vehicle_intents = rules.vehicle_intents;
       lr.scene.vehicle_poses = rules.vehicle_poses;
       lr.scene.vehicle_starts = rules.vehicle_starts;
+      lr.scene.person_starts = rules.person_starts;
     }
     for (std::string &w : warns)
       lr.warnings.push_back("ari: " + w);
@@ -1918,6 +1979,7 @@ std::vector<std::string> AppRuntime::load(const std::string &requested) {
     if (scene_) {
       std::vector<std::string> warns;
       if (scene_->verify(lr, &warns)) { // a missing required node custom: no half-built scene
+        report_loading(app_, "Building the scene...");
         scene_->realize(lr.scene, prefix_, &warns);
         if (!lr.scenes.empty())
           scene_->realize_scenes(lr.scenes, prefix_, &warns);
@@ -1942,7 +2004,12 @@ std::vector<std::string> AppRuntime::load(const std::string &requested) {
       }
       for (std::string &w : warns)
         lr.warnings.push_back(std::move(w));
-      if (!world_)
+      // Not when its requires: lists gl.scene as optional: the document said it copes, and the
+      // warning that entry gets (check_host_requirements) already says the scene isn't drawn.
+      const bool scene_optional =
+          std::any_of(lr.requirements.begin(), lr.requirements.end(),
+                      [](const HostRequirement &r) { return r.name == "gl.scene" && r.optional; });
+      if (!world_ && !scene_optional)
         lr.warnings.push_back("AppRuntime.load: '" + path +
                               "' declares a scene but no SceneAdapter is set; scene ignored");
     }
@@ -1973,8 +2040,13 @@ std::vector<std::string> AppRuntime::load(const std::string &requested) {
   add_keys(lr.root, std::move(lr.keys));
   { // what the isolation rules read beside the tree and the lanes: init: and tests:, run elsewhere
     std::vector<std::string> elsewhere = {lr.init_script};
-    for (const auto &[name, script] : lr.tests)
-      elsewhere.push_back(script);
+    for (const TestSpec &t : lr.tests)
+      if (!t.program.empty())
+        elsewhere.push_back(t.program);
+    for (const auto &[name, input] : lr.test_inputs)
+      for (const InputStep &s : input.steps)
+        if (s.kind == InputStep::Kind::Run)
+          elsewhere.push_back(s.source);
     rt_.set_document_programs(std::move(elsewhere));
   }
   rt_.set_root(std::move(lr.root)); // applied at the next frame boundary
@@ -1983,6 +2055,7 @@ std::vector<std::string> AppRuntime::load(const std::string &requested) {
   (void)rt_.isolated_group();
   sources_ = std::move(lr.sources);
   tests_ = std::move(lr.tests);
+  test_inputs_ = std::move(lr.test_inputs);
   stamps_ = std::move(lr.source_stamps);
   return lr.warnings;
 }
@@ -2119,6 +2192,7 @@ void AppRuntime::drain_end() {
   }
   drive_mount_worlds();
   collect_warnings();
+  collect_prints();
   for (EngineUse &e : engines_) // the engines' frame and watch hooks
     e.lane->frame();
   for (std::size_t i = 0; i < frameHooks_.size(); ++i) {
@@ -2170,7 +2244,71 @@ bool under_root(const std::string &key, const std::vector<std::string> &roots) {
       return true;
   return false;
 }
+// ARIADNE_SHELL_SH17.md 5.7 (SH17e-6; coordinator 2026-12-19, Joe can say no) each mounts: slot's
+// processes: bind the document keeps. An `own` of 0 kept with no `own_migrated` mark beside it was
+// the earlier checkbox's default, written the first time Settings drew it, so nobody chose it: it
+// reads `confined`, its default since, once. The mark is written at the first load with a store,
+// so a 0 chosen after it stays 0. A kept `own` the host set over before the load (--set) is the
+// host's: neither changed nor marked. `restored` is what was written back from `kept`.
+void confine_kept_processes(cvc::app &app, const std::string &prefix, const Widget &w,
+                            const std::vector<std::string> &roots,
+                            const std::map<std::string, std::string> &kept,
+                            const std::set<std::string> &restored) {
+  if (w.kind == Kind::Mounts && w.mounts && w.mounts->processes &&
+      !w.mounts->processes->bind.empty()) {
+    const std::string sep = cvc::state::SEPARATOR;
+    const std::string own = w.mounts->processes->bind + sep + "own";
+    const std::string mark = w.mounts->processes->bind + sep + "own_migrated";
+    const std::string own_at = resolve_bind(prefix, own);
+    const std::string mark_at = resolve_bind(prefix, mark);
+    const bool host_set = kept.count(own) != 0 && restored.count(own_at) == 0;
+    if (under_root(mark, roots) && kept_leaf(app, mark_at).empty() && !host_set) {
+      const std::string was = kept_leaf(app, own_at);
+      if (restored.count(own_at) != 0 && (was == "0" || was == "false"))
+        write<std::string>(app, own_at, "confined");
+      write<std::string>(app, mark_at, "1");
+    }
+  }
+  for (const Widget &c : w.children)
+    confine_kept_processes(app, prefix, c, roots, kept, restored);
+}
 } // namespace
+
+void AppRuntime::set_system_appearance(const std::string &mode) { rt_.set_system_appearance(mode); }
+
+void AppRuntime::set_appearance(const std::string &theme) {
+  std::string t = theme;
+  // A path is the working directory's, where the command line was typed.
+  if (is_ui_theme_uri(t) && t.find("://") == std::string::npos) {
+    std::error_code ec;
+    const std::filesystem::path abs = std::filesystem::absolute(t, ec);
+    if (!ec)
+      t = abs.lexically_normal().string();
+  }
+  rt_.set_appearance_override(t);
+}
+
+std::string AppRuntime::theme_gallery_for(const std::string &path) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in)
+    return std::string();
+  const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  // Cheap first: a theme document has a theme: block at the start of a line.
+  if (!(text.rfind("theme:", 0) == 0 || text.find("\ntheme:") != std::string::npos) ||
+      !is_ui_theme_document_text(text))
+    return std::string();
+  const UriResult g = resolve(app_, "cvc://components/appearance_gallery.ari");
+  std::error_code ec;
+  if (!g.ok || !std::filesystem::is_regular_file(g.canonical, ec))
+    throw std::runtime_error("AppRuntime.load: " + path +
+                             " is a theme document, drawn in the appearance gallery, and "
+                             "cvc://components/appearance_gallery.ari was not found: " +
+                             (g.error.empty() ? "no such document" : g.error));
+  std::error_code aec;
+  const std::filesystem::path abs = std::filesystem::absolute(path, aec);
+  rt_.set_appearance_override(aec ? path : abs.lexically_normal().string());
+  return g.canonical;
+}
 
 void AppRuntime::set_settings_store(std::shared_ptr<SettingsStore> store) {
   if (!kept_)
@@ -2180,6 +2318,7 @@ void AppRuntime::set_settings_store(std::shared_ptr<SettingsStore> store) {
     rt_.set_app_opening([this](const Runtime::KeptApp &k) { restore_app(k); });
   else
     rt_.set_app_opening(nullptr);
+  rt_.set_saved_mounted(kept_->store && kept_->active);
 }
 
 std::string AppRuntime::save_settings() { return keep_settings(true); }
@@ -2217,6 +2356,7 @@ void AppRuntime::restore_settings(LoadResult &lr, const std::string &path, bool 
       return;
     }
     k.active = true; // nothing kept yet: the first change writes it
+    confine_kept_processes(app_, prefix_, lr.root, k.roots, {}, {});
     return;
   }
   SavedSettings s;
@@ -2234,7 +2374,7 @@ void AppRuntime::restore_settings(LoadResult &lr, const std::string &path, bool 
   k.written = *text;
   k.active = true;
   // Over the document's state: seeds; a key the host set before the load (--set) keeps its value.
-  std::set<std::string> seeded;
+  std::set<std::string> seeded, restored;
   for (const auto &[key, value] : lr.state_seeds)
     seeded.insert(resolve_bind(prefix_, key));
   for (const auto &[key, value] : k.saved.leaves) {
@@ -2245,7 +2385,9 @@ void AppRuntime::restore_settings(LoadResult &lr, const std::string &path, bool 
       continue;
     write<std::string>(app_, at, value);
     rt_.note_user_value(at, value); // ARIADNE_SHELL.md 4.14: the user's, as they left it
+    restored.insert(at);
   }
+  confine_kept_processes(app_, prefix_, lr.root, k.roots, k.saved.leaves, restored);
 }
 
 void AppRuntime::restore_app(const Runtime::KeptApp &a) {
@@ -2276,6 +2418,17 @@ void AppRuntime::restore_app(const Runtime::KeptApp &a) {
     if (a.seeded || kept_leaf(app_, at).empty())
       write<std::string>(app_, at, value);
   }
+  // transfix/libcvc#2030 its own saved: keys' leaves, over its state: seeds and before its init:,
+  // as an outermost document's go back: only once its document is loaded and its keys are known,
+  // and only under them, whatever the record says.
+  if (!a.seeded || a.saved.empty())
+    return;
+  std::vector<std::string> roots;
+  for (const std::string &key : a.saved)
+    roots.push_back(key.substr(a.scope.size() + 1));
+  for (const auto &[key, value] : rec->leaves)
+    if (under_root(key, roots))
+      write<std::string>(app_, a.scope + sep + key, value);
 }
 
 std::string AppRuntime::keep_settings(bool now) {
@@ -2310,6 +2463,21 @@ std::string AppRuntime::keep_settings(bool now) {
     rec->values.clear();
     for (const std::string &key : a.pages)
       kept_leaves(app_, key, key.substr(a.scope.size() + 1), rec->values);
+    // #2030 every leaf under its own saved: keys, relative to its scope, while they fit in
+    // kSavedAppMax; past it the last that fit stay, and it is said once.
+    std::map<std::string, std::string> leaves;
+    for (const std::string &key : a.saved)
+      kept_leaves(app_, key, key.substr(a.scope.size() + 1), leaves);
+    std::size_t size = 0;
+    for (const auto &[key, value] : leaves)
+      size += key.size() + value.size();
+    if (size <= kSavedAppMax) {
+      rec->leaves = std::move(leaves);
+      k.too_large.erase(a.uri);
+    } else if (k.too_large.insert(a.uri).second) {
+      post_warning("ari: what " + a.uri + " keeps (its saved: keys) grew past " +
+                   std::to_string(kSavedAppMax / 1024) + " KB: what it kept last stays");
+    }
   }
   next.apps.erase(std::remove_if(next.apps.begin(), next.apps.end(),
                                  [](const SavedApp &x) { return x.empty(); }),
@@ -2395,7 +2563,7 @@ void AppRuntime::sync_mount_scenes() {
       rm.realized = std::make_shared<const Scene>(std::move(realized));
       if (scene_)
         rm.drawn = scene_->realize_mount(m.scope, *rm.realized, *scenes, m.scope, &warns);
-      else
+      else if (!m.scene->scene_optional) // optional: its requires: entry's warning says so
         warns.push_back("ari: this host draws no scene: the scene of " + m.name + " (mounted at '" +
                         m.scope + "') is not drawn");
       if (!rm.drawn)
@@ -2456,6 +2624,7 @@ Scene AppRuntime::mount_world_scene(const MountScene &ms, std::vector<std::strin
     sc.vehicle_intents = rules.vehicle_intents;
     sc.vehicle_poses = rules.vehicle_poses;
     sc.vehicle_starts = rules.vehicle_starts;
+    sc.person_starts = rules.person_starts;
   }
   for (std::string &x : w)
     warns->push_back("ari: " + x);
@@ -2672,6 +2841,29 @@ std::vector<std::string> AppRuntime::take_warnings() {
 
 void AppRuntime::set_warning_listener(std::function<void(const std::string &)> listener) {
   warningListener_ = std::move(listener);
+}
+
+void AppRuntime::set_print_listener(std::function<void(const std::string &)> listener) {
+  if (!listener) {
+    rt_.set_print_capture(false);
+    collect_prints(); // what is still queued goes to the listener it was printed for
+  }
+  printListener_ = std::move(listener);
+  if (printListener_)
+    rt_.set_print_capture(true);
+}
+
+void AppRuntime::collect_prints() {
+  if (!printListener_)
+    return;
+  std::size_t dropped = 0;
+  std::vector<std::string> lines = rt_.take_print_lines(&dropped);
+  if (dropped) // the oldest went: said before the lines that came after them
+    add_warning("ari: print: " + std::to_string(dropped) +
+                " print lines dropped: a program printed more than " +
+                std::to_string(Runtime::kPrintLines) + " between two frames");
+  for (const std::string &line : lines)
+    printListener_(line);
 }
 
 // §5.24 a warning of the AppRuntime's own (the Runtime posts its own) to the app's feed.

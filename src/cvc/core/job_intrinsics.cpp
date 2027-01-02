@@ -69,7 +69,10 @@ boost::any job_call::input_any(std::size_t i) const {
     return (*d)->payload;
   }
   if (const std::string *path = std::get_if<std::string>(&v.v)) {
-    cvc::state *node = se::pinned_root(_ictx).findThroughLinks(*path);
+    // Held while its data is read, as state-get's read is (STATE_EXEC_THREADED.md 4.8): an op's
+    // call may run on a worker pumping an isolated document's group, and another group's
+    // state-delete must not free the node under it.
+    const cvc::state::state_ptr node = se::pinned_root(_ictx).findThroughLinksShared(*path);
     if (!node)
       throw std::invalid_argument(where(i) + ": no state node at '" + *path + "'");
     boost::any a = node->data();
@@ -245,6 +248,13 @@ void register_job_op(se::environment_ptr env, se::intrinsics_context &ictx, cvc:
           throw std::runtime_error(name + ": the job could not start: " + why);
         return se::value_t(static_cast<std::int64_t>(pid));
       });
+
+  // Each input is a data object or a state path, and -start's last argument is the target path:
+  // @a.b written there is the path, not a read of the node (path_native).
+  const std::uint32_t inputs = op.inputs >= 31 ? 0x7fffffffu : (std::uint32_t{1} << op.inputs) - 1u;
+  se::builtins::mark_path_args(env, op.name, inputs);
+  se::builtins::mark_path_args(env, op.name + "-async", inputs);
+  se::builtins::mark_path_args(env, op.name + "-start", inputs | se::kLastPathArg);
 }
 
 void register_job_intrinsics(se::environment_ptr env, cvc::app &app) {

@@ -13,16 +13,20 @@
 // without it open() fails and the rest does nothing.
 
 #include <algorithm>
+#include <cvc/ariadne/data.h>    // data_store_key
 #include <cvc/ariadne/sandbox.h> // sandbox_state_bytes
 #include <cvc/ariadne/sandbox_process.h>
 #include <cvc/ariadne/sandbox_replica.h>
 #include <cvc/core/app.h>
 #include <cvc/state/state.h>
 #include <cvc/state/state_cluster_shard.h>
+#include <cvc/state/state_codec_registry.h>
 #include <cvc/state/state_exec/types.h>
 #include <cvc/state/state_sync_adapter.h>
 #include <deque>
 #include <mutex>
+#include <stdexcept>
+#include <string_view>
 #include <utility>
 
 #if defined(CVC_SANDBOX_PROCESSES) && !defined(__EMSCRIPTEN__)
@@ -51,6 +55,7 @@ std::string shown(const std::string &path) {
 constexpr const char kHoleOrigin[] = "shell#hole";
 constexpr const char kAnswerOrigin[] = "shell#gate";
 constexpr const char kLinkOrigin[] = "shell#link";
+constexpr const char kDataOrigin[] = "shell#data";
 
 // A link that a write goes through: the child's copy of its node's own value would land on its
 // target.
@@ -63,7 +68,83 @@ std::string text_at(const cvc::state_exec::value_t &list, std::size_t i) {
   return std::string();
 }
 
+// SH17d-9 a dataset's status leaf as the store has it, under its entry in the child.
+cvc::state_mutation data_value(const std::string &to, cvc::state &from) {
+  cvc::state_mutation m;
+  m.origin_node_id = kDataOrigin;
+  m.path = to;
+  m.op = cvc::state_mutation_op::set_value;
+  m.string_value = from.value();
+  m.type_name = from.valueTypeName();
+  return m;
+}
+
+// SH17d-10 a SandboxDataOutput's bytes on the pipe: its id, eight bytes, least significant first.
+std::vector<unsigned char> output_bytes(std::uint64_t id) {
+  std::vector<unsigned char> b(8);
+  for (std::size_t i = 0; i < b.size(); ++i)
+    b[i] = static_cast<unsigned char>(id >> (8 * i));
+  return b;
+}
+boost::any output_from(const std::vector<unsigned char> &b) {
+  if (b.size() != 8)
+    throw std::invalid_argument("a SandboxDataOutput is 8 bytes, not " + std::to_string(b.size()));
+  SandboxDataOutput o;
+  for (std::size_t i = 0; i < b.size(); ++i)
+    o.id |= static_cast<std::uint64_t>(b[i]) << (8 * i);
+  return boost::any(o);
+}
+
+// SH17d-10 ... and the reference to an output the child holds on its node's data().
+cvc::state_mutation output_ref(const std::string &to, std::uint64_t id) {
+  cvc::state_mutation m;
+  m.origin_node_id = kDataOrigin;
+  m.path = to;
+  m.op = cvc::state_mutation_op::set_data;
+  m.type_name = kSandboxDataOutputType;
+  m.payload = cvc::state_payload::inline_data(output_bytes(id));
+  return m;
+}
+
+// SH17d-10 a payload a program reads as a data object (state-data-get): not a value, which it
+// reads as a copy, nor bytes. Only those are its data's outputs by reference.
+bool held_as_object(const boost::any &d) {
+  return !d.empty() && !boost::any_cast<cvc::state_exec::value_t>(&d) &&
+         !boost::any_cast<std::string>(&d);
+}
+
 } // namespace
+
+void register_sandbox_codecs(cvc::state_codec_registry &registry) {
+  registry.register_codec(
+      kSandboxDataOutputType,
+      [](const boost::any &v) { return output_bytes(boost::any_cast<SandboxDataOutput>(v).id); },
+      output_from);
+}
+
+std::uint64_t SandboxOutputHandles::put(const cvc::state_exec::data_object_ptr &obj) {
+  if (obj)
+    if (const auto *o = boost::any_cast<SandboxDataOutput>(&obj->payload); o && o->id != 0)
+      return o->id;
+  throw std::invalid_argument(
+      "cbor: a data_object doesn't cross (only data does, and its data's outputs by reference)");
+}
+
+cvc::state_exec::data_object_ptr SandboxOutputHandles::get(std::uint64_t) const { return nullptr; }
+
+std::uint64_t SandboxOutputLookup::put(const cvc::state_exec::data_object_ptr &) {
+  throw std::invalid_argument("cbor: a data_object doesn't cross back to its process");
+}
+
+cvc::state_exec::data_object_ptr SandboxOutputLookup::get(std::uint64_t handle) const {
+  boost::any payload = replica_.output(handle);
+  if (payload.empty())
+    return nullptr;
+  auto obj = std::make_shared<cvc::state_exec::data_object>();
+  obj->type_name = payload.type().name(); // as state-data-get makes one
+  obj->payload = std::move(payload);
+  return obj;
+}
 
 cvc::state_exec::value_t encode_sandbox_links(const std::vector<SandboxLink> &set,
                                               const std::vector<std::string> &clear) {
@@ -148,6 +229,28 @@ struct SandboxReplica::Impl {
   // node), as they were last sent.
   std::vector<std::string> link_nodes;
   std::map<std::string, SandboxLink> sent_links;
+  // SH17d-9 the datasets bound under the mount, and each status leaf (and SH17d-10 output) the
+  // child holds (by its path there): the store's node it mirrors, that node's revision when it was
+  // last sent and the output's reference (0: a status leaf).
+  std::vector<SandboxDataset> datasets;
+  struct Mirrored {
+    std::string from;
+    std::uint64_t rev = 0, id = 0;
+    bool operator==(const Mirrored &) const = default;
+  };
+  std::map<std::string, Mirrored> data_sent;
+  // What the child should hold under a dataset's entry: the store's node, and an output's
+  // reference (0: a status leaf).
+  struct Want {
+    std::string from;
+    std::uint64_t id = 0;
+  };
+  // SH17d-10 each output's reference, by its path in the child (the store's node it was given
+  // for, and the id: a new one when that node changes), and whether each store node a program would
+  // read as a data object, as of its revision. The shell's thread's, as wanted_data is.
+  mutable std::map<std::string, std::pair<std::string, std::uint64_t>> output_ids;
+  mutable std::uint64_t next_output = 0;
+  mutable std::map<std::string, std::pair<std::uint64_t, bool>> held;
 
   struct Refused {
     std::string path, why;
@@ -183,6 +286,20 @@ struct SandboxReplica::Impl {
   // A "links" message (or several, kSandboxLinksPerMessage entries each); false when one was not
   // sent.
   bool send_links(const std::vector<SandboxLink> &set, const std::vector<std::string> &clear);
+  // SH17d-9 the status leaves the child should hold now, by their path there: each dataset's
+  // status, error, progress and rev that its store node has, the store's leaf each mirrors; and
+  // (SH17d-10) each of its outputs a program reads as a data object, by reference.
+  std::map<std::string, Want> wanted_data() const;
+  // Its value, and an output's reference after it: false when one was not sent.
+  bool send_mirrored(const std::string &to, cvc::state &from, std::uint64_t id);
+  // SH17d-10 the gate's outputs, as `data` has them.
+  void gate_outputs(const std::map<std::string, Want> &data) const {
+    std::vector<std::string> paths;
+    for (const auto &[to, w] : data)
+      if (w.id != 0)
+        paths.push_back(to);
+    gate->set_dataset_outputs(std::move(paths));
+  }
   bool is_hole(const std::string &path) const {
     return std::any_of(holes.begin(), holes.end(),
                        [&](const MountWriteGate::Hole &h) { return h.path == path; });
@@ -246,9 +363,23 @@ void SandboxReplica::set_holes(std::vector<MountWriteGate::Hole> holes) {
 }
 
 void SandboxReplica::set_world_running(bool running) { m_->gate->set_world_running(running); }
+void SandboxReplica::set_own_windows(std::vector<std::string> windows,
+                                     std::vector<std::string> tabs) {
+  m_->gate->set_own_windows(std::move(windows), std::move(tabs));
+}
 void SandboxReplica::set_memory_cap(std::uint64_t bytes) { m_->cap = bytes; }
 void SandboxReplica::set_links(std::vector<std::string> nodes) {
   m_->link_nodes = std::move(nodes);
+}
+
+void SandboxReplica::set_datasets(std::vector<SandboxDataset> datasets) {
+  if (datasets == m_->datasets)
+    return;
+  std::vector<std::string> entries;
+  for (const SandboxDataset &d : datasets)
+    entries.push_back(d.path);
+  m_->gate->set_datasets(std::move(entries));
+  m_->datasets = std::move(datasets);
 }
 
 std::vector<SandboxLink> SandboxReplica::links() const {
@@ -277,6 +408,82 @@ std::map<std::string, SandboxLink> SandboxReplica::Impl::wanted_links() const {
     out.emplace(path, std::move(l));
   }
   return out;
+}
+
+std::map<std::string, SandboxReplica::Impl::Want> SandboxReplica::Impl::wanted_data() const {
+  std::map<std::string, Want> out;
+  std::map<std::string, std::pair<std::uint64_t, bool>> seen;
+  cvc::state &tree = cvc::state::instance(app);
+  for (const SandboxDataset &d : datasets) {
+    if (d.path == root || !gate->inside(d.path) || is_hole(d.path) || below_hole(d.path) ||
+        std::any_of(sent_links.begin(), sent_links.end(),
+                    [&](const auto &l) { return at_or_below(d.path, l.first); }))
+      continue;
+    // Its entry links to its store node now (a dataset closed, or bound again elsewhere, is not).
+    cvc::state *entry = tree.findDescendant(d.path);
+    if (!entry || !entry->isLink() || entry->linkTarget() != d.node)
+      continue;
+    for (const std::string_view leaf : kDatasetStatusLeaves) {
+      std::string to = d.path + cvc::state::SEPARATOR + std::string(leaf);
+      std::string from = d.node + cvc::state::SEPARATOR + std::string(leaf);
+      if (gate->inside(to) && tree.findDescendant(from))
+        out.emplace(std::move(to), Want{std::move(from)});
+    }
+    // SH17d-10 its outputs: each child of the store's node that is no key of the store's own and
+    // whose payload a program reads as a data object. A payload is looked at again only when its
+    // node changes: reading it copies it.
+    cvc::state *node = tree.findDescendant(d.node);
+    if (!node)
+      continue;
+    for (const std::string &item : node->childNames()) {
+      if (data_store_key(item))
+        continue;
+      std::string to = d.path + cvc::state::SEPARATOR + item;
+      std::string from = d.node + cvc::state::SEPARATOR + item;
+      cvc::state *n = tree.findDescendant(from);
+      if (!n || n->isLink() || !gate->inside(to))
+        continue;
+      const std::uint64_t rev = n->revision();
+      const auto h = held.find(from);
+      const bool object = h != held.end() && h->second.first == rev && rev != 0
+                              ? h->second.second
+                              : held_as_object(n->data());
+      seen[from] = {rev, object};
+      if (!object)
+        continue;
+      auto &[given, id] = output_ids[to];
+      if (given != from || id == 0) {
+        given = from;
+        id = ++next_output;
+      }
+      out.emplace(std::move(to), Want{std::move(from), id});
+    }
+  }
+  held = std::move(seen);
+  std::erase_if(output_ids, [&](const auto &o) {
+    const auto w = out.find(o.first);
+    return w == out.end() || w->second.id != o.second.second;
+  });
+  return out;
+}
+
+bool SandboxReplica::Impl::send_mirrored(const std::string &to, cvc::state &from,
+                                         std::uint64_t id) {
+  if (!send(data_value(to, from)))
+    return false;
+  return id == 0 || send(output_ref(to, id));
+}
+
+boost::any SandboxReplica::output(std::uint64_t id) const {
+  if (id == 0)
+    return boost::any();
+  for (const auto &[to, w] : m_->wanted_data())
+    if (w.id == id) {
+      cvc::state *n = cvc::state::instance(m_->app).findDescendant(w.from);
+      boost::any d = n ? n->data() : boost::any();
+      return held_as_object(d) ? d : boost::any();
+    }
+  return boost::any();
 }
 
 bool SandboxReplica::Impl::send_links(const std::vector<SandboxLink> &set,
@@ -330,8 +537,14 @@ SandboxReplica::Impl::snapshot_at(const std::string &prefix) const {
   std::vector<cvc::state_transport::snapshot_entry> out;
   if (!at_or_below(prefix, root) || !gate->inside(prefix))
     return out;
+  const std::map<std::string, Want> data = wanted_data();
   for (cvc::state_transport::snapshot_entry &e : shard->snapshot(prefix)) {
     if (!at_or_below(e.path, prefix))
+      continue;
+    // SH17d-9 a dataset's status leaf is the store's (below); a node the entry holds of its own
+    // there never crosses.
+    if (std::any_of(data.begin(), data.end(),
+                    [&](const auto &d) { return at_or_below(e.path, d.first); }))
       continue;
     const MountWriteGate::Hole *hole = nullptr;
     bool under_hole = false;
@@ -371,6 +584,21 @@ SandboxReplica::Impl::snapshot_at(const std::string &prefix) const {
         e.string_value = n->resolvedValue();
         out.push_back(std::move(e));
       }
+  // SH17d-9 the datasets' status leaves under it, as the store has them, and (SH17d-10) their
+  // outputs by reference.
+  for (const auto &[to, w] : data)
+    if (at_or_below(to, prefix))
+      if (cvc::state *n = cvc::state::instance(app).findDescendant(w.from)) {
+        cvc::state_transport::snapshot_entry e;
+        e.path = to;
+        e.string_value = n->value();
+        e.type_name = n->valueTypeName();
+        if (w.id != 0) {
+          e.data_type_name = kSandboxDataOutputType;
+          e.data_payload = cvc::state_payload::inline_data(output_bytes(w.id));
+        }
+        out.push_back(std::move(e));
+      }
   return out;
 }
 
@@ -404,6 +632,9 @@ void SandboxReplica::Impl::answer(const Refused &r) {
     return;
   cvc::state *n = cvc::state::instance(app).findDescendant(r.path);
   const auto linked = sent_links.find(r.path);
+  const std::map<std::string, Want> data = wanted_data();
+  const auto mirrored = std::find_if(data.begin(), data.end(),
+                                     [&](const auto &d) { return at_or_below(r.path, d.first); });
   bool sent = false;
   if (r.subtree && n) {
     sent = t->push_snapshot_to(std::string(), snapshot_at(r.path)) > 0;
@@ -414,6 +645,17 @@ void SandboxReplica::Impl::answer(const Refused &r) {
         again.push_back(l);
     if (!again.empty())
       send_links(again, {});
+  } else if (mirrored != data.end()) {
+    // SH17d-9 a dataset's status leaf (SH17d-10 or output), or a key below one: the store's value
+    // (and the output's reference), and nothing below it.
+    if (r.path == mirrored->first) {
+      if (cvc::state *from = cvc::state::instance(app).findDescendant(mirrored->second.from))
+        sent = send_mirrored(r.path, *from, mirrored->second.id);
+    } else {
+      cvc::state_mutation m = cvc::state_transport::tree_removal(*shard, r.path);
+      m.origin_node_id = kAnswerOrigin;
+      sent = send(std::move(m));
+    }
   } else if (linked != sent_links.end() && writes_through(linked->second)) {
     // 5.4 a node the child holds as a link that writes through: what it holds is the link (its
     // own value there would land on the target), so the link is made again.
@@ -480,6 +722,8 @@ bool SandboxReplica::open() {
                                     {"root", cvc::state_exec::value_t(m_->root)}}))))
     return false;
   t->push_snapshot_to(std::string(), snapshot());
+  // SH17d-10 the outputs it sent are the store's.
+  m_->gate_outputs(m_->wanted_data());
   for (auto &[path, rev] : m_->hole_sent) // sent in the snapshot: from their revision now
     if (cvc::state *n = cvc::state::instance(m_->app).findDescendant(path))
       if (cvc::state::link_resolution r = n->resolveLink(); r.target)
@@ -562,6 +806,8 @@ std::size_t SandboxReplica::pump() {
   if (!t || !m_->opened)
     return 0;
   std::size_t n = 0, journal = 0;
+  const std::map<std::string, Impl::Want> data = m_->wanted_data();
+  m_->gate_outputs(data);
   // 5.4 the links that went or changed are cleared before the frame's journal, and the links that
   // came or changed are made after it, so a write on a node's own value reaches the child's node
   // while it is plain there too: one made before its node became a link, or after it stopped
@@ -596,6 +842,11 @@ std::size_t SandboxReplica::pump() {
     if (std::any_of(m_->holes.begin(), m_->holes.end(),
                     [&](const MountWriteGate::Hole &h) { return at_or_below(m.path, h.path); }))
       continue;
+    // SH17d-9 nor on a node the entry holds of its own under a status leaf: the child has the
+    // store's there.
+    if (std::any_of(data.begin(), data.end(),
+                    [&](const auto &d) { return at_or_below(m.path, d.first); }))
+      continue;
     if (t->publish(m).delivered > 0)
       ++journal;
   }
@@ -624,6 +875,32 @@ std::size_t SandboxReplica::pump() {
     m.type_name = r.target->valueTypeName();
     if (m_->send(std::move(m)))
       ++n;
+  }
+  // SH17d-9 a dataset's status leaf whenever the store changes it (its revision read before its
+  // value: a change between them goes again next frame). One the child should no longer hold goes
+  // from it.
+  for (auto it = m_->data_sent.begin(); it != m_->data_sent.end();) {
+    if (data.count(it->first)) {
+      ++it;
+      continue;
+    }
+    cvc::state_mutation m = cvc::state_transport::tree_removal(*m_->shard, it->first);
+    m.origin_node_id = kDataOrigin;
+    if (m_->send(std::move(m)))
+      ++n;
+    it = m_->data_sent.erase(it);
+  }
+  for (const auto &[to, w] : data) {
+    cvc::state *src = cvc::state::instance(m_->app).findDescendant(w.from);
+    if (!src)
+      continue;
+    const Impl::Mirrored now{w.from, src->revision(), w.id};
+    if (const auto s = m_->data_sent.find(to); s != m_->data_sent.end() && s->second == now)
+      continue;
+    if (m_->send_mirrored(to, *src, w.id)) {
+      m_->data_sent[to] = now;
+      ++n;
+    }
   }
   std::lock_guard<std::mutex> l(m_->book->mu);
   m_->book->stats.sent += journal; // the holes' values were counted as they went

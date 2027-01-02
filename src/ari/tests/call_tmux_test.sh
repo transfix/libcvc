@@ -4,8 +4,9 @@
 # A call's window in a terminal (components/call.ari, ARIADNE_CALLS.md §5): DOC (call_terminal.ari)
 # runs with `ari run --backend BACKEND` (ftxui or tvision) in a 100x40 tmux pane, the component
 # library at COMPONENTS, driven by its keys.
-#   1. It shows the call: live and encrypted, you, Bob, Cy (a guest, talking) and a member that
-#      does not verify, by its reason and never by a name; and that this device can't play it.
+#   1. It shows the call: titled by its call.title, live and encrypted, you, Bob, Cy (a guest,
+#      talking) and a member that does not verify, by its reason and never by a name; and that
+#      this device can't play it.
 #   2. Tab to Safety code, Enter: the code shows, with its devices.
 #   3. Tab on to Hang up, Enter: the call ends, "left".
 # Exits 77 (skipped) without tmux or without the backend in this ari.
@@ -46,12 +47,13 @@ keys() { tmux -L "$sock" send-keys -t ari "$@"; }
 
 # 1. The call.
 wait_for "live, end-to-end encrypted" || fail "the call never went live"
-for want in "You" "Bob" "Cy" "guest" "talking" "not verified: its call token" "can't play the call"; do
+for want in "Call with Bob and Cy" "You" "Bob" "Cy" "guest" "talking" \
+  "not verified: its call token" "can't play the call"; do
   grep -qF -- "$want" <<<"$(screen)" || fail "the window does not show '$want'"
 done
 grep -qF "Mallory" <<<"$(screen)" && fail "a name that was not verified shows"
 grep -qF "12345 67890" <<<"$(screen)" && fail "the safety code shows before it is asked for"
-echo "ari run --backend $backend: the call's members, who talks and the no-audio line show"
+echo "ari run --backend $backend: the call's title, members, who talks and the no-audio line show"
 
 # 2. Tab to Safety code, Enter.
 keys Tab

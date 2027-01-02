@@ -431,8 +431,8 @@ std::string fingerprint(const LoadResult &r) {
     for (const SceneNode &n : s.nodes)
       fingerprint(n, out);
   out << r.init_script << '\n' << r.on_tick_script << '\n';
-  for (const auto &t : r.tests)
-    out << t.first << '=' << t.second << '\n';
+  for (const TestSpec &t : r.tests)
+    out << t.name << '=' << t.program << '\n';
   for (const FunctionDef &f : r.functions)
     out << f.name << '=' << f.source << '\n';
   for (const DataSpec &d : r.data)
@@ -521,7 +521,9 @@ TEST(AriadneDocCoverage, WalkerAndLoaderAgreeOnEveryDocument) {
 // The printer (printer.h, the state-exec-lang workstream's T1-3) writes every DSL text in the
 // repository's documents so that it reads back as it was, as s-expressions and as clew: each DSL
 // scalar census_file lists, and each document's functions, init: and resident handlers, and
-// tests. A scalar that starts with `(` but isn't DSL (a label) is skipped.
+// tests. A scalar that starts with `(` but isn't DSL (a label) is skipped. The converter that
+// keeps comments (T1-5, convert_source) turns each text into clew and back; it checks each result
+// reads back with the same forms and comments, and the clew converted back is unchanged.
 TEST(AriadneDocCoverage, EveryDocumentsDslTextReadsBackWhenPrinted) {
   SKIP_WITHOUT_YAML();
   const std::vector<fs::path> docs = repo_documents();
@@ -531,7 +533,7 @@ TEST(AriadneDocCoverage, EveryDocumentsDslTextReadsBackWhenPrinted) {
   for (cvc::app *a : {&walker, &loader})
     register_cvc_uri_handler(*a, {components});
 
-  std::size_t texts = 0, failures = 0;
+  std::size_t texts = 0, failures = 0, with_comments = 0;
   const auto check = [&](const std::string &where, const std::string &text) {
     std::vector<se::value_t> forms;
     try {
@@ -566,6 +568,25 @@ TEST(AriadneDocCoverage, EveryDocumentsDslTextReadsBackWhenPrinted) {
                       << text << "\n--- written\n"
                       << written;
     }
+    std::string clew;
+    try {
+      se::print_options to_clew, to_sexp;
+      to_clew.dialect = se::text_dialect::clew;
+      clew = se::convert_source(text, se::text_dialect::sexp, to_clew);
+      const std::string sexp = se::convert_source(clew, se::text_dialect::clew, to_sexp);
+      if (se::convert_source(sexp, se::text_dialect::sexp, to_clew) != clew && ++failures <= 10)
+        ADD_FAILURE() << where
+                      << ": converted to clew and back, it converts differently\n--- text\n"
+                      << text << "\n--- clew\n"
+                      << clew << "\n--- sexp\n"
+                      << sexp;
+    } catch (const std::exception &e) {
+      if (++failures <= 10)
+        ADD_FAILURE() << where << ": converting: " << e.what() << "\n--- text\n"
+                      << text << "\n--- clew\n"
+                      << clew;
+    }
+    with_comments += text.find(';') != std::string::npos;
   };
   for (const fs::path &p : docs) {
     const doc_census c = census_file(walker, p.string());
@@ -585,12 +606,13 @@ TEST(AriadneDocCoverage, EveryDocumentsDslTextReadsBackWhenPrinted) {
           {"on_signal", &r.on_signal_script}})
       if (!script->empty())
         check(file + " " + what, *script);
-    for (const auto &[name, program] : r.tests)
-      check(file + " test " + name, program);
+    for (const TestSpec &t : r.tests)
+      check(file + " test " + t.name, t.program);
   }
   EXPECT_EQ(failures, 0u);
   EXPECT_GT(texts, 1000u);
-  std::cout << texts << " DSL texts written both ways and read back\n";
+  std::cout << texts << " DSL texts written both ways and read back, and converted ("
+            << with_comments << " with a ';')\n";
 }
 
 // -- ACV-5: the runtime layer, its shard and the report ---------------------------------------
@@ -836,6 +858,73 @@ TEST(AriadneDocCoverage, RuntimeCountsByWhereTheyAreWritten) {
   child.doc.program_started("(state-set \"go\" 1)");
   EXPECT_EQ(counter_of(record_at(child.shard(), "runtime", 9, 9, "program"), "runs"), 1u);
   EXPECT_EQ(child.doc.anonymous(), 0u);
+}
+
+// docs/CLEW.md: a field written in clew runs as the s-expressions it reads into, and coverage keys
+// each of their lists where its clew line is written: a function form, the program a run joins
+// it to, and a tagged field, also after the sandbox hand-off.
+TEST(AriadneDocCoverage, AClewFieldIsKeyedWhereItsLinesAre) {
+  SKIP_WITHOUT_YAML();
+  TempPath dir("t14b_clew");
+  fs::create_directories(dir);
+  const fs::path doc = dir / "clew.ari";
+  write_text(doc, "meta: { min_libcvc: \"0.0.0\" }\n"          // 1
+                  "dsl: clew\n"                                // 2
+                  "functions: |\n"                             // 3
+                  "  defun twice (x)\n"                        // 4
+                  "    * 2 x\n"                                // 5
+                  "init: |\n"                                  // 6
+                  "  state-set \"a\"\n"                        // 7
+                  "    twice 1\n"                              // 8
+                  "root:\n"                                    // 9
+                  "  - button: Go\n"                           // 10
+                  "    on: !clew state-set \"go\" (+ 1 2)\n"); // 11
+  cvc::app app;
+  coverage_tables &cov = enable_exec_coverage(app);
+  const LoadResult r = load_file(app, doc.string());
+  ASSERT_TRUE(r.ok) << r.error;
+  const std::string init_text = "(state-set \"a\" (twice 1))\n";
+  ASSERT_EQ(r.init_script, init_text);
+  ASSERT_EQ(r.functions.size(), 1u);
+  ASSERT_EQ(r.functions[0].source, "(defun twice (x) (* 2 x))");
+
+  const auto at = [](const se::coverage_registry &reg, const se::value_t &list) {
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> out;
+    for (const se::coverage_key &k : reg.keys_of(std::get<se::list_ptr>(list.v).get()))
+      out.emplace_back(k.line, k.column);
+    return out;
+  };
+  using lc = std::vector<std::pair<std::uint32_t, std::uint32_t>>;
+  // The function and init: parsed together, as the init lane does (FunctionScope::prelude).
+  se::parse_options po;
+  po.coverage = &cov.dsl;
+  const std::vector<se::value_t> joined =
+      se::parse_all(r.functions[0].source + "\n" + init_text, po);
+  ASSERT_EQ(joined.size(), 2u);
+  const se::list_ptr defun = std::get<se::list_ptr>(joined[0].v);
+  ASSERT_EQ(defun->size(), 4u);
+  EXPECT_EQ(at(cov.dsl, joined[0]), (lc{{4, 3}}));   // defun twice (x)
+  EXPECT_EQ(at(cov.dsl, (*defun)[3]), (lc{{5, 5}})); // * 2 x, its block
+  const se::list_ptr script = std::get<se::list_ptr>(joined[1].v);
+  ASSERT_EQ(script->size(), 3u);
+  EXPECT_EQ(at(cov.dsl, joined[1]), (lc{{7, 3}}));    // state-set "a"
+  EXPECT_EQ(at(cov.dsl, (*script)[2]), (lc{{8, 5}})); // twice 1, its block
+
+  // The tagged field, as a sandbox's table records it from the hand-off: at its clew text, past
+  // the tag.
+  const std::string on_text = "(state-set \"go\" (+ 1 2))";
+  const std::string where = cov.doc.origins_text(on_text);
+  EXPECT_NE(where.find("clew.ari\t11\t15\t"), std::string::npos) << where;
+  coverage_tables child;
+  child.doc.add_origins_text(on_text, where);
+  se::parse_options cpo;
+  cpo.coverage = &child.dsl;
+  const std::vector<se::value_t> on = se::parse_all(on_text, cpo);
+  ASSERT_EQ(on.size(), 1u);
+  const se::list_ptr call = std::get<se::list_ptr>(on[0].v);
+  ASSERT_EQ(call->size(), 3u);
+  EXPECT_EQ(at(child.dsl, on[0]), (lc{{11, 15}}));
+  EXPECT_EQ(at(child.dsl, (*call)[2]), (lc{{11, 30}})); // (+ 1 2): where it is in the clew
 }
 
 // ACV-8: what the runtime layer counts while a context is in force (a document test) is that
@@ -1086,7 +1175,7 @@ TEST(AriadneDocCoverage, AProgramThatOpensWithACommentIsAProgram) {
     ASSERT_TRUE(r.ok) << r.error;
     ASSERT_EQ(r.tests.size(), 2u);
     // Each program counted by its own text, as the runtime does (run_init's cov_text, run_program).
-    for (const std::string *text : {&r.init_script, &r.tests[1].second, &r.tests[1].second}) {
+    for (const std::string *text : {&r.init_script, &r.tests[1].program, &r.tests[1].program}) {
       cov.doc.program_started(*text);
       cov.doc.program_ended(*text, program_end::ok);
     }
@@ -1106,6 +1195,49 @@ TEST(AriadneDocCoverage, AProgramThatOpensWithACommentIsAProgram) {
   EXPECT_NE(rep.lcov.find("FNDA:0,tests.plain\n"), std::string::npos) << rep.lcov;
   EXPECT_NE(rep.lcov.find("FN:9,tests.comment_first\n"), std::string::npos) << rep.lcov;
   EXPECT_NE(rep.lcov.find("FNDA:2,tests.comment_first\n"), std::string::npos) << rep.lcov;
+}
+
+// ACV-8: a scripted case (a list of input steps) has no program text of its own. Each run: step
+// is a program, listed by its key path; a wait: expression is a predicate, never a program.
+TEST(AriadneDocCoverage, ReportListsAScriptsRunStepsNotItsWaits) {
+  SKIP_WITHOUT_YAML();
+  TempPath dir("acv8_script_report");
+  fs::create_directories(dir);
+  write_text(dir / "scripted.ari", "meta: { min_libcvc: \"0.0.0\" }\n"
+                                   "root:\n"
+                                   "  - text: Hi\n"
+                                   "tests:\n"
+                                   "  plain: (state-set \"x\" 1)\n"
+                                   "  by_keys:\n"
+                                   "    - key: F5\n"
+                                   "    - wait: (= 1 1)\n"
+                                   "    - wait: {until: (= 2 2), timeout: 1}\n"
+                                   "    - run: (state-set \"y\" 2)\n");
+  code_base cb;
+  ASSERT_TRUE(parse_code_base("gate docs *.ari\n", cb));
+  se::coverage_sum sum;
+  {
+    cvc::app app;
+    coverage_tables &cov = enable_exec_coverage(app);
+    const LoadResult r = load_file(app, (dir / "scripted.ari").string());
+    ASSERT_TRUE(r.ok) << r.error;
+    cov.doc.program_started("(state-set \"y\" 2)");
+    cov.doc.program_ended("(state-set \"y\" 2)", program_end::ok);
+    sum.add(cov.shard());
+  }
+  cvc::app app;
+  report_options o;
+  o.root = dir.string();
+  o.test_name = "t";
+  const coverage_report_result rep = coverage_report(app, cb, sum, o);
+  ASSERT_EQ(rep.files.size(), 1u) << rep.summary;
+  EXPECT_EQ(rep.files[0].programs, 2u) << rep.lcov;
+  EXPECT_EQ(rep.files[0].programs_run, 1u) << rep.lcov;
+  EXPECT_NE(rep.lcov.find("FN:5,tests.plain\n"), std::string::npos) << rep.lcov;
+  EXPECT_NE(rep.lcov.find("FNDA:0,tests.plain\n"), std::string::npos) << rep.lcov;
+  EXPECT_NE(rep.lcov.find("FN:10,tests.by_keys[3].run\n"), std::string::npos) << rep.lcov;
+  EXPECT_NE(rep.lcov.find("FNDA:1,tests.by_keys[3].run\n"), std::string::npos) << rep.lcov;
+  EXPECT_EQ(rep.lcov.find(".wait"), std::string::npos) << rep.lcov;
 }
 
 // The loader records weakly canonical paths, so a root named another way (through a link, or by

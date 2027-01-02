@@ -47,7 +47,13 @@
 // everything it needs before it is confined (its warm-up), then drops what the warm-up ran with
 // (on Windows the token its first thread impersonated) before its Hello; the shell checks the
 // rest from outside at that Hello. ACV-5's coverage shard, which a confined process cannot write,
-// goes to the shell as a coverage message, which the shell writes.
+// goes to the shell as a coverage message, which the shell writes. On Linux the shell passes
+// --confine, and --ns when it started it in namespaces of its own: ari-sandbox is then their PID
+// namespace's init, which forks the process that runs (become_namespace_init), and that process
+// confines itself at its warm-up's end; its Hello names landlock when Landlock, not an empty root,
+// confines its files. On macOS (SH17e-4) --confine has it apply its sandbox profile there; on
+// OpenBSD its pledge and an empty unveil, on FreeBSD capability mode (SH17e-5), which the shell
+// does not ask for until a BSD CI job runs them.
 //
 // Built with CVC_SANDBOX_TEST_HOOKS (ari-sandbox-test), it also takes the tests' hooks:
 //   --test-crash-at-start          crash before Hello
@@ -55,10 +61,13 @@
 //   --test-no-hello                never send Hello
 //   --test-print N                 write N lines to stdout and to stderr before Hello
 //   --test-start-delay MS          wait MS before anything else (a slow start)
+//   --test-hold APP FILE           when it is APP's, wait before anything else until FILE is there
+//                                  (the test says which application's process answers last)
 //   --test-refuse-adopt            answer each moved family (SH17f's adopt) refused
 //   --test-ignore-adopt            never answer a moved family (the shell rolls back after 5 s)
 //   --test-slow-adopt MS           wait MS before restoring a moved family (a slow restore)
-//   --test-keep-token              (SH17e) keep the warm-up's token: the shell's check refuses it
+//   --test-keep-token              (SH17e) do not confine itself (on Windows it keeps the warm-up's
+//                                  token): the shell's check refuses it
 // and its players' feed is a scripted one (SH17d-7b), whose bytes are its script: "test-feed" and
 // words key=value: duration (2 s), fps (25), video and audio (1: the media has them), fail (open
 // fails with the rest of the line), big (1: pictures twice the box, which the shell refuses), hang
@@ -110,11 +119,14 @@
 #include <cvc/state/state_exec/value_cbor.h>
 #include <cvc/state/state_transport_pipe.h>
 #include <deque>
+#include <filesystem>
 #include <iostream>
 #include <locale>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -207,6 +219,17 @@ struct Pipe {
   bool ok() const { return fd >= 0; }
 #endif
 };
+
+#if !defined(_WIN32)
+// SH17e-2: an allocation failed past its data limit. It says so on its log and exits with the code
+// the shell reports as out of memory, rather than throw into code that cannot go on without it. It
+// allocates nothing: a fixed line by write(2), then _exit (no atexit handler or destructor runs).
+[[noreturn]] void out_of_memory() {
+  constexpr char line[] = "ari-sandbox: an allocation failed: out of memory\n";
+  (void)!::write(2, line, sizeof(line) - 1);
+  ::_exit(ca::kSandboxExitOutOfMemory);
+}
+#endif
 
 #if defined(CVC_SANDBOX_TEST_HOOKS)
 [[noreturn]] void crash() {
@@ -378,6 +401,7 @@ struct Replica {
 } // namespace
 
 int main(int argc, char **argv) {
+  ari_sandbox::become_namespace_init(argc, argv); // Linux in its namespaces: the init stays there
 #if defined(_WIN32)
   // No dialog for a crash, an abort or a missing file: the shell sees the exit and says why.
   SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
@@ -392,9 +416,11 @@ int main(int argc, char **argv) {
   bool decode_only = false; // SH17d-4b --decode
   [[maybe_unused]] bool crash_at_start = false, no_hello = false;
   [[maybe_unused]] long print_lines = 0, start_delay_ms = 0;
+  [[maybe_unused]] std::string hold_app, hold_file;
   [[maybe_unused]] bool refuse_adopt = false, ignore_adopt = false;
   [[maybe_unused]] long slow_adopt_ms = 0;
   [[maybe_unused]] bool keep_token = false;
+  ari_sandbox::Confinement confinement;
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
     const bool has = i + 1 < argc;
@@ -414,6 +440,10 @@ int main(int argc, char **argv) {
         app = argv[++i];
       else if (a == "--decode")
         decode_only = true;
+      else if (a == "--confine")
+        confinement.requested = true;
+      else if (a == "--ns")
+        confinement.namespaces = true;
 #if defined(CVC_SANDBOX_TEST_HOOKS)
       else if (a == "--test-crash-at-start")
         crash_at_start = true;
@@ -425,7 +455,10 @@ int main(int argc, char **argv) {
         print_lines = std::stol(argv[++i]);
       else if (a == "--test-start-delay" && has)
         start_delay_ms = std::stol(argv[++i]);
-      else if (a == "--test-refuse-adopt")
+      else if (a == "--test-hold" && i + 2 < argc) {
+        hold_app = argv[++i];
+        hold_file = argv[++i];
+      } else if (a == "--test-refuse-adopt")
         refuse_adopt = true;
       else if (a == "--test-ignore-adopt")
         ignore_adopt = true;
@@ -456,6 +489,9 @@ int main(int argc, char **argv) {
 #if defined(CVC_SANDBOX_TEST_HOOKS)
   if (start_delay_ms > 0) // a slow start: the shell sees it starting, however fast its frames go
     std::this_thread::sleep_for(std::chrono::milliseconds(start_delay_ms));
+  if (!hold_file.empty() && app == hold_app)
+    for (std::error_code ec; !std::filesystem::exists(hold_file, ec);)
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
   for (long i = 0; i < print_lines; ++i) {
     std::printf("ari-sandbox-test stdout line %ld\n", i);
     std::fprintf(stderr, "ari-sandbox-test stderr line %ld\n", i);
@@ -606,6 +642,7 @@ int main(int argc, char **argv) {
       replica->root = root;
       replica->shard = std::make_unique<cvc::state_cluster_shard>(replica->app, ca::kSandboxCluster,
                                                                   transport.node_id(), root);
+      ca::register_sandbox_codecs(replica->shard->codecs()); // SH17d-10 its data's outputs
       replica->shard->set_transport(&transport);
       replica->shard->attach();
       transport.register_shard(replica->shard.get());
@@ -818,11 +855,19 @@ int main(int argc, char **argv) {
   // SH17e (4.2 step 4): its warm-up is over, everything it needs is loaded and made; what the
   // warm-up ran with goes before its Hello, and the shell checks the rest at that Hello.
   std::string not_confined;
-  if (!keep_token && !ari_sandbox::confine_self(not_confined)) {
+  if (!keep_token && !ari_sandbox::confine_self(confinement, not_confined)) {
     std::cerr << "ari-sandbox: it could not be confined: " << not_confined << "\n";
     std::fflush(stderr);
     std::_Exit(1);
   }
+  if (confinement.files == "landlock")
+    hello.capabilities.emplace_back(ca::kSandboxLandlockCapability);
+#if !defined(_WIN32)
+  // Linux: past RLIMIT_DATA an allocation fails (4.7); macOS kills by its footprint first, but an
+  // allocation the system refuses says the same.
+  if (!confinement.files.empty())
+    std::set_new_handler(out_of_memory);
+#endif
   if (!transport.send_hello(hello))
     return 1;
   // The reader: what it reads waits in the inbox for the main thread. Its end of file is the

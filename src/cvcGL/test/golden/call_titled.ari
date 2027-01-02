@@ -1,0 +1,23 @@
+# call_titled.ari — golden: components/call.ari's windows titled from state (ARIADNE_CALLS.md
+# §5.1): the app writes call.title ("Call with Ada") before it joins, and incoming.title for the
+# dialog ("Call from Cy"), and each window shows its own in place of its title arg (Call, Incoming
+# call). A call of 1, you waiting for Ada, with a second call ringing over it. The relay and the
+# media are data/call_fakes.ari's.
+
+meta: { name: golden call windows titled from state, min_libcvc: 4.0.16 }
+
+import: [cvc://components/call.ari, data/call_fakes.ari]
+
+init: |
+  (state-set "call.title" "Call with Ada")
+  (state-set "incoming.title" "Call from Cy")
+  (state-set "incoming.from" "Cy")
+  (state-set "incoming.open" "1")
+
+windows:
+  - include: call_window
+  - include: call_incoming
+
+on_tick: |
+  (golden-call 1 "audio")
+  (call-incoming-step "incoming")

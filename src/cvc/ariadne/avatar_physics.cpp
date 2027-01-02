@@ -21,9 +21,14 @@
 #include <cvc/geometry/height_field.h>
 #include <cvc/physics/flow_velocity.h>
 #include <cvc/physics/g1_walker.h>
+#include <cvc/physics/mujoco_contact.h>
 #include <cvc/physics/world.h>
 #include <cvc/physics/world_geometry.h> // add_world_geometry
+#include <limits>
+#include <map>
 #include <stdexcept>
+#include <string>
+#include <vector>
 
 namespace cvc {
 namespace ariadne {
@@ -40,6 +45,20 @@ ph::body_id bid(std::uint32_t v) {
 
 ph::quat yaw_quat(double yaw) {
   return ph::quat{std::cos(0.5 * yaw), 0.0, 0.0, std::sin(0.5 * yaw)};
+}
+
+// The world spin (rad/s) that turns A into B over DT seconds, the shorter way round.
+ph::vec3 spin_between(const ph::quat &a, const ph::quat &b, double dt) {
+  // d = b a*: the turn from A to B, in the world's frame.
+  const double w = b.w * a.w + b.x * a.x + b.y * a.y + b.z * a.z;
+  const double x = -b.w * a.x + b.x * a.w - b.y * a.z + b.z * a.y;
+  const double y = -b.w * a.y + b.x * a.z + b.y * a.w - b.z * a.x;
+  const double z = -b.w * a.z - b.x * a.y + b.y * a.x + b.z * a.w;
+  const double s = std::sqrt(x * x + y * y + z * z);
+  if (s < 1e-12 || dt <= 0.0)
+    return {};
+  const double angle = 2.0 * std::atan2(s, std::abs(w)), k = (w < 0.0 ? -1.0 : 1.0) / s;
+  return ph::vec3{x * k, y * k, z * k} * (angle / dt);
 }
 
 // The yaw of a rotation about +Z (the only rotation an avatar is ever given).
@@ -63,9 +82,52 @@ ph::vec3 on_terrain(const cvc::height_field *t, double x, double y) {
 // A robot's proxy stands this far over its feet (m), at most a quarter of the box: clear of the
 // ground under it, and of a slope's rise across its width up to about 30 degrees.
 constexpr double kProxyClearance = 0.15;
+// A followed peer's joint blocks further apart than this (world ticks) give no rates.
+constexpr std::uint64_t kPeerRateTicks = 30;
 // The most one step's touch may change the robot's velocity by (m/s): a body set into another
 // (a respawn) can be thrown out faster than any car hits.
 constexpr double kMaxKick = 20.0;
+
+// Contact slots (avatar_world::fill_slots): another robot's link is a candidate when it is within
+// kSlotSkin of the robot's bounding box once each has moved over the drive's steps at its velocity
+// (the world's bodies: mujoco_contact_options, the same skin).
+constexpr double kSlotSkin = 0.05; // m
+
+double length(const ph::vec3 &v) { return std::sqrt(v.x * v.x + v.y * v.y + v.z * v.z); }
+ph::vec3 cross(const ph::vec3 &a, const ph::vec3 &b) {
+  return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
+}
+ph::quat qmul(const ph::quat &a, const ph::quat &b) {
+  return {
+      a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z, a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+      a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x, a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w};
+}
+ph::quat qconj(const ph::quat &q) { return {q.w, -q.x, -q.y, -q.z}; }
+ph::vec3 qrot(const ph::quat &q, const ph::vec3 &v) {
+  const ph::quat p = qmul(qmul(q, {0.0, v.x, v.y, v.z}), qconj(q));
+  return {p.x, p.y, p.z};
+}
+// How far point p is from the box [lo, hi] (0 inside).
+double box_distance(const ph::vec3 &lo, const ph::vec3 &hi, const ph::vec3 &p) {
+  const double dx = std::max({lo.x - p.x, 0.0, p.x - hi.x});
+  const double dy = std::max({lo.y - p.y, 0.0, p.y - hi.y});
+  const double dz = std::max({lo.z - p.z, 0.0, p.z - hi.z});
+  return std::sqrt(dx * dx + dy * dy + dz * dz);
+}
+bool boxes_meet(const ph::vec3 &alo, const ph::vec3 &ahi, const ph::vec3 &blo,
+                const ph::vec3 &bhi) {
+  return !(ahi.x < blo.x || ahi.y < blo.y || ahi.z < blo.z || alo.x > bhi.x || alo.y > bhi.y ||
+           alo.z > bhi.z);
+}
+// Two friction tables alike, NaN (the model's own) matching NaN.
+bool same_table(const std::vector<double> &a, const std::vector<double> &b) {
+  if (a.size() != b.size())
+    return false;
+  for (std::size_t i = 0; i < a.size(); ++i)
+    if (!(a[i] == b[i] || (std::isnan(a[i]) && std::isnan(b[i]))))
+      return false;
+  return true;
+}
 
 } // namespace
 
@@ -178,6 +240,11 @@ std::uint32_t avatar_world::create_body(avatar &a, const ph::body_state &feet) {
   // A new body touches nothing yet (the ids it touched may be gone, or another body's now).
   a.touching.clear();
   a.touched = false;
+  a.queued.clear();
+  a.touches.clear();
+  a.ghosts.clear();
+  a.ghost_robots.clear();
+  a.ghost_boxes.clear();
   const avatar_body &body = kind_of(a).body;
   if (!a.g1)
     return create_avatar(body, feet, a.dynamic, a.mass);
@@ -203,7 +270,14 @@ std::uint32_t avatar_world::create_body(avatar &a, const ph::body_state &feet) {
   d.linear_damping = 0.0;
   d.angular_damping = 0.0;
   d.allow_sleeping = false;
-  return _world->add_body(d).value;
+  const ph::body_id id = _world->add_body(d);
+  // A robot that meets the world in MuJoCo (its contact slots: the moving bodies and the static
+  // ones' surfaces) leaves it to that: its proxy meets nothing.
+  if (a.g1->robot().contact_slots() > 0) {
+    _world->set_meets_moving(id, false);
+    _world->set_meets_statics(id, false);
+  }
+  return id.value;
 }
 
 void avatar_world::set_statics(const std::vector<avatar_static> &statics) {
@@ -387,7 +461,7 @@ void avatar_world::add_avatar(const std::string &pid, const ph::body_state &feet
   avatar a;
   a.dynamic = dynamic;
   a.mass = _kind.body.mass;
-  a.energy.reserve = _energy.reserve_max; // rested
+  a.energy.reserve = energy_of(a).reserve_max; // rested
   a.energy.ledger.start = a.energy.reserve;
   if (_kind.humanoid.on && dynamic) {
     try {
@@ -397,13 +471,17 @@ void avatar_world::add_avatar(const std::string &pid, const ph::body_state &feet
     }
   }
   a.id = create_body(a, a.g1 ? walker_feet(*a.g1) : feet);
-  _avatars[pid] = std::move(a);
+  avatar &added = _avatars[pid] = std::move(a);
+  if (added.g1)
+    ghost_overlaps(added);
 }
 
 void avatar_world::remove_avatar(const std::string &pid) {
   auto it = _avatars.find(pid);
   if (it == _avatars.end())
     return;
+  if (_shared_policy.enabled && !_shared_follower) // its grant back
+    _shared.level += it->second.grant, _shared.lent -= it->second.grant;
   _world->remove_body(bid(it->second.id));
   _avatars.erase(it);
 }
@@ -419,21 +497,190 @@ void avatar_world::drive(const std::string &pid, const avatar_intent &in) {
   avatar &a = _avatars.at(pid);
   if (!a.dynamic)
     return;
+  // A run asks faster than the controller's walk_speed (a hair over it: the keys ask exactly
+  // walk_speed, which the wire's text may round). Its share of what this drive pays goes on the
+  // run line, unless it swims (a swimmer's sprint is swimming's) or is a stand-in (it pays
+  // nothing).
+  const avatar_kind &k = kind_of(a);
+  const double asked = std::hypot(in.move.x, in.move.y);
+  const bool running =
+      !k.robot_stand_in && std::isfinite(asked) && asked > k.walk_speed * (1.0 + 1e-9) + 1e-12;
+  avatar_ledger &book = a.energy.ledger;
+  const auto paid = [&book] {
+    return book.work + book.carried + book.robot_motors + book.robot_copper + book.robot_idle;
+  };
+  const double paid_before = paid(), moved_before = book.distance;
+  const double refilled_before = book.refilled, overflow_before = book.overflow;
+  if (!_shared_policy.enabled) // no shared reserve: its refill comes from nowhere
+    a.grant = refill_ask(a);
   if (a.g1) {
     drive_humanoid(a, in);
+  } else {
+    ph::body_state s = _world->state(bid(a.id));
+    if (k.swim.on) {
+      drive_walker2(a, s, in);
+    } else {
+      drive_walker(a, s, in.move.x, in.move.y, energy_of(a).force_max, foot_price(a));
+      jump(a, s, in);
+    }
+    // Upright, facing the intent: a pushed box must not tip over.
+    s.rotation = yaw_quat(in.yaw);
+    s.angular_velocity = ph::vec3{0.0, 0.0, 0.0};
+    _world->set_state(bid(a.id), s);
+  }
+  if (running && a.motion != avatar_motion::swimming) {
+    book.ran += paid() - paid_before;
+    book.ran_distance += book.distance - moved_before;
+  }
+  settle(a, refilled_before, overflow_before);
+}
+
+const char *avatar_refill_state_name(avatar_refill_state s) {
+  switch (s) {
+  case avatar_refill_state::walk:
+    return "walk";
+  case avatar_refill_state::run:
+    return "run";
+  case avatar_refill_state::exhausted:
+    return "exhausted";
+  case avatar_refill_state::rest:
+    break;
+  }
+  return "rest";
+}
+
+double avatar_energy_policy::refill(avatar_refill_state s) const {
+  switch (s) {
+  case avatar_refill_state::walk:
+    return refill_walk;
+  case avatar_refill_state::run:
+    return refill_run;
+  case avatar_refill_state::exhausted:
+    return refill_exhausted;
+  case avatar_refill_state::rest:
+    break;
+  }
+  return refill_rest;
+}
+
+avatar_refill_state avatar_world::refill_state(const avatar &a) const {
+  if (a.energy.exhausted)
+    return avatar_refill_state::exhausted;
+  // A robot walks or runs as it is told: its pelvis surges past its walk speed within each stride.
+  double speed = a.commanded;
+  if (!a.g1) {
+    const ph::vec3 v = _world->state(bid(a.id)).linear_velocity;
+    speed = std::hypot(v.x, v.y);
+  }
+  if (!(speed >= 0.1))
+    return avatar_refill_state::rest;
+  return speed > 1.05 * kind_of(a).walk_speed ? avatar_refill_state::run
+                                              : avatar_refill_state::walk;
+}
+
+double avatar_world::refill_ask(avatar &a) const {
+  const avatar_kind &k = kind_of(a);
+  avatar_energy &e = a.energy;
+  if (!a.dynamic || k.robot_stand_in || !energy_of(a).enabled || (a.g1 && !k.humanoid.charge)) {
+    e.state = avatar_refill_state::rest, e.refill = 0.0;
+    return 0.0;
+  }
+  e.state = refill_state(a);
+  e.refill = std::max(0.0, energy_of(a).refill(e.state));
+  return e.refill * _dt;
+}
+
+void avatar_world::refill() {
+  if (!_shared_policy.enabled) { // each from nowhere
+    for (auto &kv : _avatars)
+      kv.second.grant = refill_ask(kv.second);
+    _shared.share = 1.0;
     return;
   }
-  ph::body_state s = _world->state(bid(a.id));
-  if (kind_of(a).swim.on) {
-    drive_walker2(a, s, in);
-  } else {
-    drive_walker(a, s, in.move.x, in.move.y, _energy.force_max, _energy.transport_cost);
-    jump(a, s, in);
+  // A follower grants the server's share of each ask, and keeps no books.
+  if (_shared_follower) {
+    double asked = 0.0;
+    for (auto &kv : _avatars) {
+      kv.second.grant = refill_ask(kv.second);
+      asked += kv.second.grant;
+      kv.second.grant *= _shared.share;
+      kv.second.energy.refill *= _shared.share;
+    }
+    _shared.asked = asked / _dt;
+    return;
   }
-  // Upright, facing the intent: a pushed box must not tip over.
-  s.rotation = yaw_quat(in.yaw);
-  s.angular_velocity = ph::vec3{0.0, 0.0, 0.0};
-  _world->set_state(bid(a.id), s);
+  // What an undriven avatar left of its last grant comes back, and it regenerates; then each
+  // budget asks, and gets all it asked or, when that is more than it holds, the same share of it.
+  double asked = 0.0;
+  for (auto &kv : _avatars) {
+    avatar &a = kv.second;
+    _shared.level += a.grant, _shared.lent -= a.grant;
+    a.grant = refill_ask(a);
+    asked += a.grant;
+  }
+  const double regen = std::max(0.0, _shared_policy.regen) * _dt;
+  const double kept = std::clamp(_shared_policy.capacity - _shared.level, 0.0, regen);
+  _shared.level += kept;
+  _shared.ledger.regenerated += regen;
+  _shared.ledger.spilled += regen - kept;
+  _shared.asked = asked / _dt;
+  _shared.share = asked > _shared.level ? std::max(0.0, _shared.level) / asked : 1.0;
+  double lent = 0.0;
+  for (auto &kv : _avatars) {
+    avatar &a = kv.second;
+    a.grant *= _shared.share;
+    a.energy.refill *= _shared.share;
+    lent += a.grant;
+  }
+  const double left = _shared.level - lent;
+  _shared.level = std::max(0.0, left);
+  _shared.lent += lent;
+  _shared.ledger.corrections += _shared.level - left; // rounding, when it gives all it holds
+}
+
+void avatar_world::settle(avatar &a, double refilled_before, double overflow_before) {
+  if (_shared_policy.enabled && !_shared_follower) {
+    const avatar_ledger &book = a.energy.ledger;
+    // What it could not hold, or a grant its drive did not book, goes back.
+    const double back = std::clamp((a.grant - (book.refilled - refilled_before)) +
+                                       (book.overflow - overflow_before),
+                                   0.0, a.grant);
+    _shared.lent -= a.grant;
+    _shared.ledger.given += a.grant - back;
+    _shared.level += back;
+  }
+  a.grant = 0.0;
+}
+
+void avatar_world::set_shared_policy(const avatar_shared_policy &p) {
+  const double was = _shared.level + _shared.lent;
+  if (p.enabled != _shared_policy.enabled) // grants lent under the old one are void
+    for (auto &kv : _avatars)
+      kv.second.grant = 0.0;
+  if (!p.enabled || p.enabled != _shared_policy.enabled)
+    _shared.lent = 0.0;
+  if (!p.enabled)
+    _shared.level = 0.0, _shared.share = 1.0;
+  else if (!_shared_policy.enabled) // made, or turned on
+    _shared.level = std::clamp(p.start, 0.0, std::max(0.0, p.capacity));
+  else
+    _shared.level = std::min(_shared.level, std::max(0.0, p.capacity));
+  if (!_shared_made && p.enabled && !_shared_follower) {
+    _shared.ledger.start = _shared.level;
+    _shared_made = true;
+  } else {
+    _shared.ledger.corrections += _shared.level + _shared.lent - was;
+  }
+  _shared_policy = p;
+}
+
+void avatar_world::set_shared_reserve(double level, double share) {
+  if (!std::isfinite(level) || !std::isfinite(share))
+    return;
+  const double was = _shared.level;
+  _shared.level = std::clamp(level, 0.0, std::max(0.0, _shared_policy.capacity));
+  _shared.share = std::clamp(share, 0.0, 1.0);
+  _shared.ledger.corrections += _shared.level - was;
 }
 
 void avatar_world::jump(avatar &a, ph::body_state &s, const avatar_intent &in) const {
@@ -460,10 +707,10 @@ bool avatar_world::standing(const avatar &a, const ph::body_state &s) const {
 }
 
 bool avatar_world::pay_work(avatar &a, double cost) const {
-  if (!_energy.enabled)
+  if (!energy_of(a).enabled || kind_of(a).robot_stand_in)
     return true;
   const bool stopped =
-      _energy.empty == avatar_energy_policy::when_empty::stop && a.energy.exhausted;
+      energy_of(a).empty == avatar_energy_policy::when_empty::stop && a.energy.exhausted;
   if (stopped || cost > a.energy.reserve)
     return false;
   a.energy.reserve -= cost;
@@ -497,7 +744,7 @@ void avatar_world::drive_walker2(avatar &a, ph::body_state &s, const avatar_inte
   a.motion = m;
 
   if (m == avatar_motion::walking) {
-    drive_walker(a, s, in.move.x, in.move.y, _energy.force_max, _energy.transport_cost);
+    drive_walker(a, s, in.move.x, in.move.y, energy_of(a).force_max, foot_price(a));
     jump(a, s, in);
     return;
   }
@@ -505,7 +752,7 @@ void avatar_world::drive_walker2(avatar &a, ph::body_state &s, const avatar_inte
     const double span = w.swim_depth - w.wade_depth;
     const double into = span > 0.0 ? std::clamp((depth - w.wade_depth) / span, 0.0, 1.0) : 1.0;
     const double k = 1.0 - w.wade_slow * into;
-    drive_walker(a, s, k * in.move.x, k * in.move.y, _energy.force_max, _energy.transport_cost);
+    drive_walker(a, s, k * in.move.x, k * in.move.y, energy_of(a).force_max, foot_price(a));
     if (depth <= 0.5 * w.swim_depth)
       jump(a, s, in);
     return;
@@ -526,7 +773,7 @@ void avatar_world::drive_walker2(avatar &a, ph::body_state &s, const avatar_inte
   }
   avatar_ledger &book = a.energy.ledger;
   const double paid_before = book.work + book.carried, swum_before = book.distance;
-  drive_walker(a, rel, tx, ty, w.swim_force, cost);
+  drive_walker(a, rel, tx, ty, w.swim_force, avatar_carry_price{cost, 0.0, cost, 0.0});
   s.linear_velocity.x = rel.linear_velocity.x + cx;
   s.linear_velocity.y = rel.linear_velocity.y + cy;
   const double surface = feet + depth;
@@ -586,8 +833,43 @@ bool avatar_world::climb_out(avatar &a, ph::body_state &s, const avatar_intent &
   return true;
 }
 
+double avatar_carry_price::at(double v) const {
+  if (!(v1 > v0) || v <= v0)
+    return c0;
+  if (v >= v1)
+    return c1;
+  return c0 + (c1 - c0) * (v - v0) / (v1 - v0);
+}
+
+double avatar_carry_price::speed_for(double x) const {
+  constexpr double kFree = std::numeric_limits<double>::infinity();
+  if (free())
+    return kFree;
+  if (!(v1 > v0) || c1 == c0)
+    return c0 > 0.0 ? x / c0 : kFree;
+  if (c0 * v0 >= x) // walking pays for it
+    return c0 > 0.0 ? x / c0 : v0;
+  if (c1 * v1 <= x) // past the run's speed
+    return c1 > 0.0 ? x / c1 : kFree;
+  // On the rise between them: at(v) v = s v^2 + b v, with s its slope (above 0: c1 > c0 here, as
+  // foot_price makes it).
+  const double s = (c1 - c0) / (v1 - v0), b = c0 - s * v0;
+  if (!(s > 0.0))
+    return c0 > 0.0 ? x / c0 : kFree;
+  return (-b + std::sqrt(std::max(0.0, b * b + 4.0 * s * x))) / (2.0 * s);
+}
+
+avatar_carry_price avatar_foot_price(const avatar_energy_policy &p, double walk, double run) {
+  return avatar_carry_price{p.transport_cost, walk, std::max(p.transport_cost, p.run_cost), run};
+}
+
+avatar_carry_price avatar_world::foot_price(const avatar &a) const {
+  const avatar_kind &k = kind_of(a);
+  return avatar_foot_price(_energy, k.walk_speed, k.run_speed);
+}
+
 void avatar_world::drive_walker(avatar &a, ph::body_state &s, double tx0, double ty0, double force,
-                                double cost) const {
+                                const avatar_carry_price &price) const {
   // Horizontal only: gravity (and whatever the solver does) keeps the vertical.
   const double m = a.mass, dt = _dt;
   const double v0x = s.linear_velocity.x, v0y = s.linear_velocity.y;
@@ -601,12 +883,16 @@ void avatar_world::drive_walker(avatar &a, ph::body_state &s, double tx0, double
   double dvx = 0.0, dvy = 0.0;
   avatar_energy &e = a.energy;
   avatar_ledger &book = e.ledger;
-  if (!_energy.enabled) {
+  const bool stand_in = kind_of(a).robot_stand_in;
+  if (!energy_of(a).enabled || stand_in) {
     capped_change(tx0, ty0, dvx, dvy);
     s.linear_velocity.x += dvx, s.linear_velocity.y += dvy;
-    // No budget: nothing is spent, and the reserve stays full (any change booked as a correction).
-    book.corrections += _energy.reserve_max - e.reserve;
-    e.reserve = _energy.reserve_max, e.power = 0.0, e.exhausted = false;
+    if (stand_in) { // a robot's stand-in: its draw is booked where the robot runs
+      e.power = 0.0;
+    } else { // no budget: nothing is spent, and the reserve stays full (a change is a correction)
+      book.corrections += energy_of(a).reserve_max - e.reserve;
+      e.reserve = energy_of(a).reserve_max, e.power = 0.0, e.exhausted = false;
+    }
     book.distance += std::sqrt(s.linear_velocity.x * s.linear_velocity.x +
                                s.linear_velocity.y * s.linear_velocity.y) *
                      dt;
@@ -616,16 +902,17 @@ void avatar_world::drive_walker(avatar &a, ph::body_state &s, double tx0, double
 
   // The body's weight under the world's gravity (what carrying it along is priced by).
   const double g = std::sqrt(ph::dot(_gravity, _gravity));
-  const double refill = _energy.power_rest * dt;
+  const double refill = a.grant; // from the shared reserve (refill()), or from nowhere (drive())
   // What this step may spend: the reserve plus its refill, at most power_max's worth; an
   // exhausted `stop` avatar only its refill, and none of it on speeding up.
-  const bool stopped = _energy.empty == avatar_energy_policy::when_empty::stop && e.exhausted;
-  const double spend = stopped ? refill : std::min(_energy.power_max * dt, e.reserve + refill);
+  const bool stopped = energy_of(a).empty == avatar_energy_policy::when_empty::stop && e.exhausted;
+  const double spend = stopped ? refill : std::min(energy_of(a).power_max * dt, e.reserve + refill);
   // The fastest it can afford to carry itself along (no limit without a transport cost).
-  const double carry = cost * m * g;
+  const double mg = m * g;
+  const auto carry_at = [&](double v) { return price.at(v) * mg; }; // N: carrying at speed v
   double tx = tx0, ty = ty0;
-  if (carry > 0.0) {
-    const double v_afford = stopped ? 0.0 : spend / (carry * dt);
+  if (!price.free() && mg > 0.0) {
+    const double v_afford = stopped ? 0.0 : price.speed_for(spend / (mg * dt));
     const double t = std::sqrt(tx * tx + ty * ty);
     if (t > v_afford && t > 0.0)
       tx *= v_afford / t, ty *= v_afford / t;
@@ -637,8 +924,8 @@ void avatar_world::drive_walker(avatar &a, ph::body_state &s, double tx0, double
   const double a2 = 0.5 * m * (dvx * dvx + dvy * dvy);
   const double b = m * (v0x * dvx + v0y * dvy);
   double v1x = v0x + dvx, v1y = v0y + dvy;
-  const double for_work =
-      stopped ? 0.0 : std::max(0.0, spend - carry * std::sqrt(v1x * v1x + v1y * v1y) * dt);
+  const double v1 = std::sqrt(v1x * v1x + v1y * v1y);
+  const double for_work = stopped ? 0.0 : std::max(0.0, spend - carry_at(v1) * v1 * dt);
   double k = 1.0;
   if (a2 > 0.0 && a2 + b > for_work) {
     const double disc = b * b + 4.0 * a2 * for_work;
@@ -648,15 +935,15 @@ void avatar_world::drive_walker(avatar &a, ph::body_state &s, double tx0, double
   s.linear_velocity.x = v1x, s.linear_velocity.y = v1y;
   const double speed = std::sqrt(v1x * v1x + v1y * v1y);
   const double work = std::max(0.0, a2 * k * k + b * k);
-  const double carried = carry * speed * dt;
+  const double carried = carry_at(speed) * speed * dt;
   const double spent = work + carried;
   const double unclamped = e.reserve + refill - spent;
-  e.reserve = std::clamp(unclamped, 0.0, _energy.reserve_max);
+  e.reserve = std::clamp(unclamped, 0.0, energy_of(a).reserve_max);
   e.power = spent / dt;
   book.refilled += refill;
   book.work += work;
   book.carried += carried;
-  book.overflow += std::max(0.0, unclamped - _energy.reserve_max);
+  book.overflow += std::max(0.0, unclamped - energy_of(a).reserve_max);
   book.unpaid += std::max(0.0, -unclamped);
   book.distance += speed * dt;
   book.time += dt;
@@ -665,20 +952,33 @@ void avatar_world::drive_walker(avatar &a, ph::body_state &s, double tx0, double
     book.exhausted_time += dt;
   if (e.reserve <= 0.0)
     e.exhausted = true;
-  else if (e.exhausted && e.reserve >= _energy.recover_fraction * _energy.reserve_max)
+  else if (e.exhausted && e.reserve >= energy_of(a).recover_fraction * energy_of(a).reserve_max)
+    e.exhausted = false;
+}
+
+void avatar_world::retune(avatar &a, const avatar_energy_policy &before,
+                          const avatar_energy_policy &p) {
+  if (before == p)
+    return;
+  avatar_energy &e = a.energy;
+  const double was = e.reserve;
+  const bool full = !before.enabled || e.reserve >= before.reserve_max;
+  e.reserve = !p.enabled || full ? p.reserve_max : std::min(e.reserve, p.reserve_max);
+  e.ledger.corrections += e.reserve - was; // a new policy's cut or fill
+  if (!p.enabled || p.empty != avatar_energy_policy::when_empty::stop)
     e.exhausted = false;
 }
 
 void avatar_world::set_energy_policy(const avatar_energy_policy &p) {
+  const avatar_energy_policy before = _energy;
   _energy = p;
-  for (auto &kv : _avatars) {
-    avatar_energy &e = kv.second.energy;
-    const double before = e.reserve;
-    e.reserve = p.enabled ? std::min(e.reserve, p.reserve_max) : p.reserve_max;
-    e.ledger.corrections += e.reserve - before; // a new policy's cut or fill
-    if (!p.enabled || p.empty != avatar_energy_policy::when_empty::stop)
-      e.exhausted = false;
-  }
+  for (auto &kv : _avatars)
+    if (!kind_of(kv.second).energy) // one of its own kind's keeps that
+      retune(kv.second, before, p);
+}
+
+const avatar_energy_policy &avatar_world::energy_policy(const std::string &pid) const {
+  return energy_of(_avatars.at(pid));
 }
 
 avatar_energy avatar_world::energy(const std::string &pid) const { return _avatars.at(pid).energy; }
@@ -729,7 +1029,7 @@ void avatar_world::set_reserve(const std::string &pid, double joules) {
   if (!a.dynamic || !std::isfinite(joules))
     return;
   const double before = a.energy.reserve;
-  a.energy.reserve = std::clamp(joules, 0.0, _energy.reserve_max);
+  a.energy.reserve = std::clamp(joules, 0.0, energy_of(a).reserve_max);
   a.energy.ledger.corrections += a.energy.reserve - before;
 }
 
@@ -745,7 +1045,9 @@ void avatar_world::place(const std::string &pid, const ph::body_state &feet) {
       a.g1->reset(at.x, at.y, quat_yaw(feet.rotation));
     }
     a.drives = 0;
+    a.queued.clear();
     set_proxy(a);
+    ghost_overlaps(a);
     return;
   }
   ph::body_state s = feet;
@@ -782,6 +1084,7 @@ bool avatar_world::restore_humanoid(const std::string &pid, const humanoid_state
     return false;
   a.g1->restore(s.walker);
   a.drives = s.drives;
+  a.queued.clear(); // what other robots' drives did to it is the time restored from's no more
   a.g1->move_to(feet.position.x, feet.position.y, quat_yaw(feet.rotation));
   set_proxy(a);
   return true;
@@ -793,6 +1096,36 @@ void avatar_world::move_kinematic(const std::string &pid, const ph::pose &feet) 
     return;
   _world->move_kinematic(
       bid(a.id), feet.position + ph::vec3{0.0, 0.0, 0.5 * kind_of(a).body.height}, feet.rotation);
+}
+
+void avatar_world::set_peer_joints(const std::string &pid, const humanoid_pose &pose) {
+  avatar &a = _avatars.at(pid);
+  if (a.dynamic)
+    return;
+  a.peer_rates.clear();
+  a.peer_pelvis_rate = ph::vec3{};
+  a.peer_spin = ph::vec3{};
+  if (pose.skeleton != "g1" || pose.joints.size() != static_cast<std::size_t>(ph::g1_joint_count)) {
+    a.peer_joints.reset();
+    a.peer_before.reset();
+    return;
+  }
+  const std::uint64_t tick = _world->tick();
+  if (!a.peer_joints || tick != a.peer_tick) { // a second block in one tick replaces the first
+    a.peer_before = a.peer_joints;
+    a.peer_before_tick = a.peer_tick;
+  }
+  a.peer_joints = std::make_shared<const humanoid_pose>(pose);
+  a.peer_tick = tick;
+  if (!a.peer_before || tick <= a.peer_before_tick || tick - a.peer_before_tick > kPeerRateTicks)
+    return;
+  const humanoid_pose &p0 = *a.peer_before;
+  const double dt = static_cast<double>(tick - a.peer_before_tick) * _dt;
+  a.peer_rates.resize(pose.joints.size());
+  for (std::size_t i = 0; i < pose.joints.size(); ++i)
+    a.peer_rates[i] = (pose.joints[i] - p0.joints[i]) / dt;
+  a.peer_pelvis_rate = (pose.pelvis - p0.pelvis) * (1.0 / dt);
+  a.peer_spin = spin_between(p0.pelvis_rotation, pose.pelvis_rotation, dt);
 }
 
 void avatar_world::set_mass(const std::string &pid, double kg) {
@@ -872,6 +1205,17 @@ avatar_humanoid avatar_humanoid_of(const std::map<std::string, double> &params) 
   get("max_vy", h.max_vy);
   get("max_wz", h.max_wz);
   get("k_yaw", h.k_yaw);
+  double charge = 1.0;
+  get("charge", charge);
+  h.charge = charge != 0.0;
+  double net = 0.0;
+  get("walk_policy", net);
+  h.walk_policy = net == 0.0 ? 0 : net == 1.0 ? 1 : net == 2.0 ? 2 : -1;
+  get("get_up", h.get_up);
+  double slots = h.contact_slots;
+  get("contact_slots", slots);
+  if (std::isfinite(slots))
+    h.contact_slots = static_cast<int>(std::clamp(std::round(slots), 0.0, 64.0));
   return h;
 }
 
@@ -894,12 +1238,19 @@ std::shared_ptr<ph::g1_walker> avatar_world::make_walker(const avatar_humanoid &
   ph::g1_walker_options o;
   o.model = h.model;
   o.terrain = h.terrain;
+  o.contact_slots = h.contact_slots;
   if (!o.terrain && std::isfinite(feet.position.z))
     o.floor_height = feet.position.z; // a flat ground: the model's floor where it stands
   const ph::vec3 at = on_terrain(o.terrain.get(), feet.position.x, feet.position.y);
   o.x = at.x;
   o.y = at.y;
   o.yaw = quat_yaw(feet.rotation);
+  if (h.walk_policy == 1)
+    o.network = &ph::g1_network_rough();
+  else if (h.walk_policy == 2)
+    o.network = &ph::g1_network_arms();
+  if (h.get_up > 0.0)
+    o.getup = &ph::g1_network_getup();
   return std::make_shared<ph::g1_walker>(o);
 }
 
@@ -918,8 +1269,11 @@ ph::body_state avatar_world::walker_feet(const ph::g1_walker &g) const {
 void avatar_world::drive_humanoid(avatar &a, const avatar_intent &in) {
   ph::g1_walker &g = *a.g1;
   const avatar_humanoid &hk = kind_of(a).humanoid;
-  const ph::vec3 c = humanoid_command(in, g.heading(), hk);
-  g.set_command(c.x, c.y, c.z);
+  // A robot whose reserve pays its draw and ran out stands (its stand mode) until it refills.
+  const bool out = hk.charge && energy_of(a).enabled && a.energy.exhausted;
+  const ph::vec3 c = out ? ph::vec3{} : humanoid_command(in, g.heading(), hk);
+  const ph::vec3 kept = g.set_command(c.x, c.y, c.z);
+  a.commanded = std::hypot(kept.x, kept.y);
   // The MuJoCo steps this drive's time reaches: drive k of a robot standing since its last reset
   // ends at k dt, which is floor(k dt / h) of its steps (a hair of slack for k dt / h landing just
   // under a whole number). Integer drives, so no time drifts on any rate.
@@ -928,23 +1282,368 @@ void avatar_world::drive_humanoid(avatar &a, const avatar_intent &in) {
   const auto due =
       static_cast<std::int64_t>(std::floor(static_cast<double>(a.drives) * _dt / h + 1e-9));
   // What hit its proxy in the last step pushes it (two-way contact): the impulse spread over the
-  // steps this drive runs, on its torso.
+  // steps this drive runs, on its torso. What other robots' drives did to its bodies since its last
+  // pushes them the same way.
+  ph::mujoco_robot &r = g.robot();
   const ph::vec3 push = proxy_push(a);
   const int n = due > g.steps() ? static_cast<int>(due - g.steps()) : 0;
-  const bool pushed = n > 0 && (push.x != 0.0 || push.y != 0.0 || push.z != 0.0);
-  if (pushed)
-    g.robot().apply_wrench(g.robot().body("torso_link"), push * (1.0 / (n * h)));
-  if (n > 0)
-    g.advance(n);
-  if (pushed)
-    g.robot().clear_wrenches();
-  if (g.fallen()) { // it cannot get up: it stands again where it fell
+  ground_friction(a);
+  ph::mujoco_world_contact wc(*_world, r);
+  wc.self = bid(a.id);
+  fill_slots(a, n, wc);
+  std::map<int, std::pair<ph::vec3, ph::vec3>> wrench; // by body: force, torque about its com
+  if (n > 0) {
+    const double over = 1.0 / (n * h);
+    if (push.x != 0.0 || push.y != 0.0 || push.z != 0.0)
+      wrench[r.body("torso_link")].first = push * over;
+    for (const auto &q : a.queued) {
+      const ph::vec3 c = r.body_com(q.first), J = q.second.first;
+      std::pair<ph::vec3, ph::vec3> &w = wrench[q.first];
+      w.first = w.first + J * over;
+      w.second = w.second + (q.second.second - cross(c, J)) * over;
+    }
+    a.queued.clear();
+    for (const auto &w : wrench)
+      r.apply_wrench(w.first, w.second.first, w.second.second);
+  }
+  const ph::g1_energy before = g.energy();
+  const ph::vec3 from = g.pelvis_position();
+  const double heading = g.heading();
+  bool failed = false;
+  try {
+    if (n > 0)
+      g.advance(n);
+  } catch (const cvc::physics_error &e) {
+    // MuJoCo found its state unusable (a body set deep into it, a runaway contact): it stands
+    // again where it was, as after a fall, and this drive's touches are given nothing.
+    std::fprintf(stderr, "avatar_world: a robot's step failed; it stands again (%s)\n", e.what());
+    failed = true;
+  }
+  a.drive_tick = _world->tick();
+  if (failed) {
+    r.clear_wrenches();
+    r.clear_slots();
+    a.touches.clear();
+    const ph::vec3 at = on_terrain(hk.terrain.get(), from.x, from.y);
+    g.reset(at.x, at.y, heading);
+    a.drives = 0;
+    a.queued.clear();
+    set_proxy(a);
+    ghost_overlaps(a, true);
+    return;
+  }
+  if (!wrench.empty())
+    r.clear_wrenches();
+  give_back(a, wc);
+  const ph::vec3 to = g.pelvis_position();
+  book_robot(a, before, g.energy(), std::hypot(to.x - from.x, to.y - from.y));
+  // Fallen: it gets up for up to get_up seconds (g1_walker gets it up); past that, or with no
+  // get_up, it stands again where it fell.
+  if (g.fallen() && (!g.can_get_up() || g.getting_up_for() >= hk.get_up)) {
     const ph::vec3 p = g.pelvis_position();
     const ph::vec3 at = on_terrain(hk.terrain.get(), p.x, p.y);
     g.reset(at.x, at.y, g.heading());
     a.drives = 0;
+    a.queued.clear();
+    set_proxy(a);
+    ghost_overlaps(a);
+    return;
   }
   set_proxy(a);
+}
+
+void avatar_world::ghost_overlaps(avatar &a, bool statics) {
+  a.ghosts.clear();
+  a.ghost_robots.clear();
+  a.ghost_boxes.clear();
+  if (!a.g1 || a.g1->robot().contact_slots() <= 0)
+    return;
+  ph::vec3 lo, hi;
+  a.g1->robot().bounds(lo, hi);
+  if (statics) // the statics where it stands: a wall it was set into, until it is out
+    a.ghost_boxes.emplace_back(lo, hi);
+  for (const ph::outside_body &o : _world->bodies_in(lo, hi))
+    if (o.id.value != a.id)
+      a.ghosts.insert(o.id.value);
+  for (const auto &kv : _avatars) {
+    if (&kv.second == &a || !kv.second.g1)
+      continue;
+    ph::vec3 blo, bhi;
+    kv.second.g1->robot().bounds(blo, bhi);
+    if (boxes_meet(lo, hi, blo, bhi))
+      a.ghost_robots.insert(kv.first);
+  }
+}
+
+// --- contact slots (docs/MUJOCO.md, "Contact with the world") ------------------------------------
+
+void avatar_world::fill_slots(avatar &a, int steps, ph::mujoco_world_contact &c) {
+  _links.clear();
+  ph::mujoco_robot &r = a.g1->robot();
+  if (r.contact_slots() <= 0 || steps <= 0)
+    return;
+  const double T = steps * ph::g1_walk_policy::physics_step;
+  ph::vec3 lo, hi;
+  r.bounds(lo, hi);
+  const ph::vec3 v = r.base_velocity();
+
+  // The robots' proxies are left out (each robot is met as itself, below). A client's peers (the
+  // kinematic avatars it follows) are met as the relay has them: a robot of this one's model whose
+  // joints the relay sent by its links (below), any other dynamic, of the avatar's mass (a robot
+  // of this one's model, of the model's), and not pushed here (the relay does that).
+  std::set<std::uint32_t> proxies;
+  std::map<std::uint32_t, double> followed; // body: mass
+  std::vector<std::string> posed;           // peers met by their links
+  const std::string &model = kind_of(a).humanoid.model;
+  for (const auto &kv : _avatars) {
+    const avatar &b = kv.second;
+    if (b.g1) {
+      proxies.insert(b.id);
+    } else if (!b.dynamic) {
+      const avatar_humanoid &bh = kind_of(b).humanoid;
+      const bool same = bh.on && bh.model == model;
+      if (same && b.peer_joints) {
+        proxies.insert(b.id);
+        posed.push_back(kv.first);
+      } else {
+        followed[b.id] = same ? r.mass() : b.mass;
+      }
+    }
+  }
+  const std::uint32_t group = _world->collision_group(bid(a.id));
+  if (!a.ghosts.empty()) { // a ghost that overlaps it no more is met again
+    std::set<std::uint32_t> still;
+    for (const ph::outside_body &o : _world->bodies_in(lo, hi))
+      if (a.ghosts.count(o.id.value))
+        still.insert(o.id.value);
+    a.ghosts = std::move(still);
+  }
+  // A failed drive's region is left behind once the robot is out of it.
+  a.ghost_boxes.erase(std::remove_if(a.ghost_boxes.begin(), a.ghost_boxes.end(),
+                                     [&](const std::pair<ph::vec3, ph::vec3> &g) {
+                                       return !boxes_meet(lo, hi, g.first, g.second);
+                                     }),
+                      a.ghost_boxes.end());
+  c.keep_body = [&](const ph::outside_body &o, ph::mujoco_slot_candidate &k) {
+    if (proxies.count(o.id.value) || !_world->meets_moving(o.id) || a.ghosts.count(o.id.value))
+      return false;
+    if (group != 0 && o.group != 0 && o.group != group)
+      return false;
+    const auto f = followed.find(o.id.value);
+    if (f != followed.end() && f->second > 0.0) {
+      k.slot.mass = k.mass = f->second;
+      k.slot.ground = true;
+      k.give = false;
+    }
+    return true;
+  };
+  c.keep_static = [&](const ph::static_face &f) {
+    if (a.ghost_boxes.empty())
+      return true;
+    ph::vec3 flo, fhi;
+    if (f.type == ph::static_face::kind::triangle) {
+      flo = {std::min({f.a.x, f.b.x, f.c.x}), std::min({f.a.y, f.b.y, f.c.y}),
+             std::min({f.a.z, f.b.z, f.c.z})};
+      fhi = {std::max({f.a.x, f.b.x, f.c.x}), std::max({f.a.y, f.b.y, f.c.y}),
+             std::max({f.a.z, f.b.z, f.c.z})};
+    } else {
+      const double e = f.type == ph::static_face::kind::sphere ? f.radius : length(f.half_extents);
+      flo = f.centre - ph::vec3{e, e, e};
+      fhi = f.centre + ph::vec3{e, e, e};
+    }
+    for (const auto &g : a.ghost_boxes)
+      if (boxes_meet(flo, fhi, g.first, g.second))
+        return false;
+    return true;
+  };
+  std::vector<ph::mujoco_slot_candidate> found;
+  c.gather(steps, found);
+
+  // Robot RB's links (its avatar OWNER's, null for a client's stand-in for a peer's robot), each
+  // with its own geoms (SAME: of this robot's model), its apparent mass and inertia, held up by
+  // the robot's joints (weightless here).
+  const auto links = [&](ph::mujoco_robot &rb, bool same, avatar *owner, const std::string &pid) {
+    for (int body = 1; body < rb.bodies() - rb.contact_slots(); ++body) {
+      ph::mujoco_link l = rb.link(body);
+      if (l.geoms.empty() || !(l.mass > 0.0))
+        continue;
+      const double gap = box_distance(lo, hi, l.position) - l.reach - length(l.velocity - v) * T;
+      if (gap > kSlotSkin)
+        continue;
+      ph::mujoco_slot_candidate k;
+      k.gap = gap;
+      ph::mujoco_slot &s = k.slot;
+      s.position = l.position;
+      s.rotation = l.rotation;
+      if (same) { // its own geoms, the largest first when there are more than a slot holds
+        std::stable_sort(l.geoms.begin(), l.geoms.end(),
+                         [](const ph::mujoco_slot_geom &x, const ph::mujoco_slot_geom &y) {
+                           return length(x.position) > length(y.position);
+                         });
+        for (std::size_t i = 0; i < l.geoms.size() && i < ph::mujoco_slot_geoms; ++i)
+          s.geoms[i] = l.geoms[i];
+      } else { // another model's: a sphere as far as its geoms reach
+        s.geoms[0].shape = ph::mujoco_slot_shape::sphere;
+        s.geoms[0].size = {l.reach, 0.0, 0.0};
+      }
+      s.mass = l.mass;
+      const double I = l.inertia > 0.0 ? l.inertia : 0.4 * l.mass * l.reach * l.reach;
+      s.inertia = {I, I, I};
+      s.com = qrot(qconj(l.rotation), l.com - l.position);
+      s.velocity = l.velocity;
+      s.spin = l.spin;
+      s.weightless = true; // held up by its own robot's joints, on its own robot's ground
+      s.ground = false;
+      k.mass = l.mass;
+      k.com = l.com;
+      k.give = false; // its push goes to its robot's next drive (give_back), if it has one here
+      k.tag = static_cast<int>(_links.size());
+      _links.push_back({owner, pid, body});
+      found.push_back(k);
+    }
+  };
+  const auto close_by = [&](ph::mujoco_robot &rb, ph::vec3 &blo, ph::vec3 &bhi) {
+    rb.bounds(blo, bhi);
+    const double sweep = length(rb.base_velocity() - v) * T + kSlotSkin;
+    const ph::vec3 sw{sweep, sweep, sweep};
+    return boxes_meet(lo - sw, hi + sw, blo, bhi);
+  };
+
+  // Other robots that have not driven yet this tick. Whatever drives later this tick leaves this
+  // one out, so each pair is met once a tick.
+  const std::uint64_t tick = _world->tick();
+  std::string self;
+  for (const auto &kv : _avatars)
+    if (&kv.second == &a)
+      self = kv.first;
+  for (auto &kv : _avatars) {
+    avatar &b = kv.second;
+    if (&b == &a || !b.g1 || !b.dynamic || b.drive_tick == tick)
+      continue;
+    ph::mujoco_robot &rb = b.g1->robot();
+    ph::vec3 blo, bhi;
+    rb.bounds(blo, bhi);
+    if (a.ghost_robots.count(kv.first) || b.ghost_robots.count(self)) {
+      if (boxes_meet(lo, hi, blo, bhi))
+        continue; // set into each other: apart first
+      a.ghost_robots.erase(kv.first);
+      b.ghost_robots.erase(self);
+    }
+    if (close_by(rb, blo, bhi))
+      links(rb, kind_of(b).humanoid.model == model, &b, kv.first);
+  }
+
+  // A client's peers of this model whose joints the relay sent: each on the stand-in, posed on its
+  // feet where they are now, moving with them.
+  for (const std::string &pid : posed) {
+    const avatar &b = _avatars.at(pid);
+    const ph::body_state feet = state(pid);
+    if (!_puppet || _puppet_model != model) {
+      _puppet = make_walker(kind_of(a).humanoid, feet);
+      _puppet_model = model;
+    }
+    const humanoid_pose &p = *b.peer_joints;
+    ph::g1_joints q{}, rates{};
+    std::copy(p.joints.begin(), p.joints.end(), q.begin());
+    if (!b.peer_rates.empty())
+      std::copy(b.peer_rates.begin(), b.peer_rates.end(), rates.begin());
+    _puppet->pose(feet.position + p.pelvis, p.pelvis_rotation, q,
+                  feet.linear_velocity + b.peer_pelvis_rate, b.peer_spin,
+                  b.peer_rates.empty() ? nullptr : &rates);
+    ph::vec3 blo, bhi;
+    if (close_by(_puppet->robot(), blo, bhi))
+      links(_puppet->robot(), true, nullptr, pid);
+  }
+  c.seat(std::move(found));
+}
+
+void avatar_world::give_back(avatar &a, ph::mujoco_world_contact &c) {
+  a.touches.clear();
+  for (const ph::mujoco_world_touch &t : c.give_back()) {
+    robot_touch rt;
+    rt.impulse = t.impulse;
+    rt.point = t.point;
+    rt.peak_force = t.peak_force;
+    rt.contacts = t.contacts;
+    if (t.tag >= 0 && t.tag < static_cast<int>(_links.size())) { // over its next drive, there
+      const link_use &u = _links[static_cast<std::size_t>(t.tag)];
+      if (u.robot) { // a client's peer's: the relay pushes it
+        std::pair<ph::vec3, ph::vec3> &q = u.robot->queued[u.link];
+        q.first = q.first + t.impulse;
+        q.second = q.second + t.moment;
+      }
+      rt.robot = u.pid;
+      rt.link = u.link;
+    } else { // world bodies have theirs already (mujoco_world_contact::give_back)
+      rt.body = t.body.value;
+      rt.fixed = t.face;
+    }
+    a.touches.push_back(rt);
+  }
+  _links.clear();
+}
+
+void avatar_world::ground_friction(avatar &a) {
+  const avatar_humanoid &h = kind_of(a).humanoid;
+  ph::mujoco_robot &r = a.g1->robot();
+  std::vector<double> mu;
+  if (!h.terrain_surfaces.empty()) {
+    const std::size_t count = _world->material_count();
+    if (count != _material_count) {
+      _material_names.clear();
+      for (std::size_t i = 0; i < count; ++i)
+        _material_names.emplace(_world->get_material(static_cast<ph::material_id>(i)).name,
+                                static_cast<std::uint32_t>(i));
+      _material_count = count;
+    }
+    mu.assign(h.terrain_surfaces.size(), std::numeric_limits<double>::quiet_NaN());
+    for (std::size_t s = 0; s < h.terrain_surfaces.size(); ++s) {
+      if (h.terrain_surfaces[s].empty())
+        continue;
+      const auto it = _material_names.find(h.terrain_surfaces[s]);
+      if (it != _material_names.end() && it->second != 0) // the default material: the model's
+        mu[s] = _world->get_material(static_cast<ph::material_id>(it->second)).friction;
+    }
+  }
+  if (!same_table(mu, r.ground_friction()))
+    r.set_ground_friction(mu);
+}
+
+std::vector<avatar_world::robot_touch> avatar_world::robot_touches(const std::string &pid) const {
+  return _avatars.at(pid).touches;
+}
+
+void avatar_world::book_robot(avatar &a, const ph::g1_energy &before, const ph::g1_energy &after,
+                              double moved) const {
+  avatar_energy &e = a.energy;
+  avatar_ledger &book = e.ledger;
+  const double motors = after.motors - before.motors, copper = after.copper - before.copper,
+               idle = after.idle - before.idle, t = after.time - before.time;
+  const double drawn = motors + copper + idle;
+  book.robot_motors += motors;
+  book.robot_copper += copper;
+  book.robot_idle += idle;
+  e.robot_mass = a.g1->robot().mass();
+  if (t > 0.0) // a drive that reached no MuJoCo step keeps the last one's power
+    e.power = drawn / t;
+  book.peak_power = std::max(book.peak_power, e.power);
+  book.distance += moved;
+  book.time += _dt;
+  if (!kind_of(a).humanoid.charge || !energy_of(a).enabled)
+    return;                      // shown, not charged
+  const double refill = a.grant; // from the shared reserve (refill()), or from nowhere (drive())
+  const double unclamped = e.reserve + refill - drawn;
+  e.reserve = std::clamp(unclamped, 0.0, energy_of(a).reserve_max);
+  book.refilled += refill;
+  book.robot_charged += drawn;
+  book.overflow += std::max(0.0, unclamped - energy_of(a).reserve_max);
+  book.unpaid += std::max(0.0, -unclamped);
+  if (e.exhausted)
+    book.exhausted_time += _dt;
+  if (e.reserve <= 0.0)
+    e.exhausted = true;
+  else if (e.exhausted && e.reserve >= energy_of(a).recover_fraction * energy_of(a).reserve_max)
+    e.exhausted = false;
 }
 
 void avatar_world::set_proxy(avatar &a) {
@@ -977,7 +1676,9 @@ void avatar_world::read_touches() {
         return &kv.second;
     return nullptr;
   };
-  for (const ph::contact_event &e : events)
+  for (const ph::contact_event &e : events) {
+    if (e.outside)
+      continue; // a contact slot's touch (give_back), not the proxy's
     for (int side = 0; side < 2; ++side) {
       avatar *a = robot(side == 0 ? e.body_a.value : e.body_b.value);
       if (!a)
@@ -994,6 +1695,7 @@ void avatar_world::read_touches() {
       if (it == t.end() || *it != other)
         t.insert(it, other);
     }
+  }
 }
 
 ph::vec3 avatar_world::proxy_push(avatar &a) {
@@ -1037,6 +1739,8 @@ void avatar_world::set_humanoid(const avatar_humanoid &h) {
       feet[kv.first] = walker_feet(*kv.second.g1);
   }
   recreate_avatars(feet);
+  for (const auto &kv : made)
+    ghost_overlaps(_avatars.at(kv.first));
 }
 
 const ph::g1_walker *avatar_world::walker_of(const std::string &pid) const {
@@ -1074,24 +1778,40 @@ void avatar_world::rekind(const std::string &pid, std::shared_ptr<const avatar_k
   a.own = std::move(own);
   if (!a.own_mass)
     a.mass = k.body.mass;
+  const bool fresh = g1 && g1 != a.g1;
   if (g1 != a.g1)
     a.drives = 0;
   a.g1 = std::move(g1);
   if (a.g1)
     feet[pid] = walker_feet(*a.g1);
   recreate_avatars(feet); // all of them, so the creation order stays the pids'
+  if (fresh)
+    ghost_overlaps(_avatars.at(pid));
 }
 
 void avatar_world::set_kind(const std::string &pid, const avatar_kind &k) {
-  const avatar &a = _avatars.at(pid);
+  avatar &a = _avatars.at(pid);
   if (a.own && *a.own == k)
     return;
-  rekind(pid, std::make_shared<const avatar_kind>(k));
+  const avatar_energy_policy before = energy_of(a);
+  avatar_kind same = kind_of(a);
+  same.energy = k.energy;
+  if (a.own && same == k) // its energy policy alone: nothing to build again
+    a.own = std::make_shared<const avatar_kind>(k);
+  else
+    rekind(pid, std::make_shared<const avatar_kind>(k));
+  avatar &now = _avatars.at(pid);
+  retune(now, before, energy_of(now));
 }
 
 void avatar_world::clear_kind(const std::string &pid) {
-  if (_avatars.at(pid).own)
-    rekind(pid, nullptr);
+  avatar &a = _avatars.at(pid);
+  if (!a.own)
+    return;
+  const avatar_energy_policy before = energy_of(a);
+  rekind(pid, nullptr);
+  avatar &now = _avatars.at(pid);
+  retune(now, before, energy_of(now));
 }
 
 bool avatar_world::has_own_kind(const std::string &pid) const {

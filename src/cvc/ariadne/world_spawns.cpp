@@ -35,6 +35,12 @@ namespace ariadne {
 
 namespace {
 
+// SH17d-8b an input of the spawn points' (kSpawnInputs), named at compile time: a pattern its list
+// lacks does not compile.
+consteval world_input_name spawn_input(std::string_view pattern) {
+  return world_input_name(kSpawnInputs, pattern);
+}
+
 constexpr double kPi = 3.14159265358979323846;
 constexpr double kClearance = 2.0; // m a point keeps from anything blocked
 constexpr double kNear = 6.0;      // m a pick reaches to the nearest point; points keep apart
@@ -383,11 +389,12 @@ struct WorldSpawns::impl {
   std::string seen_pick, seen_suggest, seen_accept, seen_clear;
 
   cvc::state *root() const { return app ? &cvc::state::instance(*app) : nullptr; }
-  std::string get(const std::string &leaf) const {
+  // An input's value (kSpawnInputs).
+  std::string get(const world_input_name &in) const {
     cvc::state *r = root();
     if (!r || key.empty())
       return std::string();
-    cvc::state *k = r->findDescendant(key + cvc::state::SEPARATOR + leaf);
+    cvc::state *k = r->findDescendant(key + cvc::state::SEPARATOR + world_input_key(in));
     return k ? k->value() : std::string();
   }
   void put(const std::string &leaf, const std::string &value) {
@@ -402,9 +409,9 @@ struct WorldSpawns::impl {
     if (!k || k->value().empty())
       (*r)(key + "." + leaf).value(value);
   }
-  double num_key(const std::string &leaf, double def) const {
+  double num_key(const world_input_name &in, double def) const {
     try {
-      const std::string v = get(leaf);
+      const std::string v = get(in);
       return v.empty() ? def : std::stod(v);
     } catch (const std::exception &) {
       return def;
@@ -459,11 +466,11 @@ struct WorldSpawns::impl {
     return grid->height[static_cast<std::size_t>(r) * grid->cols + c];
   }
   std::string policy() const {
-    const std::string p = get("policy");
+    const std::string p = get(spawn_input("policy"));
     return spawn_policy_known(p) ? p : rules.policy;
   }
   std::string scope() const {
-    const std::string s = get("scope");
+    const std::string s = get(spawn_input("scope"));
     return spawn_scope_known(s) ? s : rules.scope;
   }
 };
@@ -485,10 +492,10 @@ WorldSpawns::WorldSpawns(cvc::app *app, spawn_rules rules, std::string key)
   d.seed("suggest.spacing", "30");
   for (const char *req : {"suggest.request", "accept.request", "clear.request"})
     d.seed(req, "0");
-  d.seen_pick = d.get("pick.seq");
-  d.seen_suggest = d.get("suggest.request");
-  d.seen_accept = d.get("accept.request");
-  d.seen_clear = d.get("clear.request");
+  d.seen_pick = d.get(spawn_input("pick.seq"));
+  d.seen_suggest = d.get(spawn_input("suggest.request"));
+  d.seen_accept = d.get(spawn_input("accept.request"));
+  d.seen_clear = d.get(spawn_input("clear.request"));
   d.status = "waiting for the world's grid";
   publish();
 }
@@ -666,7 +673,7 @@ std::vector<spawn_point> WorldSpawns::suggest(int n, double spacing) {
   d.suggested.clear();
   // The tagged archetype's medium: a boat's points over the water, a land vehicle's on the roads
   // (out of water deeper than a ford).
-  const std::string archetype = d.get("tag.archetype");
+  const std::string archetype = d.get(spawn_input("tag.archetype"));
   const spawn_need need = d.need_of(archetype);
   const start_ground ground = d.ground_for(need);
   const bool water = need.medium == cvc::nav::plant_medium::water;
@@ -698,8 +705,8 @@ int WorldSpawns::accept() {
   const std::vector<spawn_point> take = std::move(d.suggested);
   d.suggested.clear();
   for (spawn_point p : take) {
-    p.team = static_cast<int>(d.num_key("tag.team", -1));
-    p.archetype = d.get("tag.archetype");
+    p.team = static_cast<int>(d.num_key(spawn_input("tag.team"), -1));
+    p.archetype = d.get(spawn_input("tag.archetype"));
     added += add(std::move(p)) != 0;
   }
   d.status = "added " + std::to_string(added) + " suggested points";
@@ -711,13 +718,15 @@ void WorldSpawns::poll() {
   impl &d = *_impl;
   if (!d.root() || d.key.empty())
     return;
-  if (const std::string s = d.get("pick.seq"); s != d.seen_pick) {
+  if (const std::string s = d.get(spawn_input("pick.seq")); s != d.seen_pick) {
     d.seen_pick = s;
-    if (d.get("pick.hit") == "1" && d.get("pick.phase") != "drag" && d.get("pick.phase") != "up") {
-      const double x = d.num_key("pick.x", 0.0), y = d.num_key("pick.y", 0.0);
-      const std::string tool = d.get("tool");
-      const int team = static_cast<int>(d.num_key("tag.team", -1));
-      const std::string archetype = d.get("tag.archetype");
+    if (d.get(spawn_input("pick.hit")) == "1" && d.get(spawn_input("pick.phase")) != "drag" &&
+        d.get(spawn_input("pick.phase")) != "up") {
+      const double x = d.num_key(spawn_input("pick.x"), 0.0),
+                   y = d.num_key(spawn_input("pick.y"), 0.0);
+      const std::string tool = d.get(spawn_input("tool"));
+      const int team = static_cast<int>(d.num_key(spawn_input("tag.team"), -1));
+      const std::string archetype = d.get(spawn_input("tag.archetype"));
       if (tool == "remove") {
         if (const int id = nearest(x, y, kNear))
           remove(id);
@@ -732,22 +741,23 @@ void WorldSpawns::poll() {
         spawn_point p;
         p.x = x;
         p.y = y;
-        p.heading = d.num_key("heading", 0.0);
+        p.heading = d.num_key(spawn_input("heading"), 0.0);
         p.team = team;
         p.archetype = archetype;
         add(std::move(p));
       }
     }
   }
-  if (const std::string s = d.get("suggest.request"); s != d.seen_suggest) {
+  if (const std::string s = d.get(spawn_input("suggest.request")); s != d.seen_suggest) {
     d.seen_suggest = s;
-    suggest(static_cast<int>(d.num_key("suggest.count", 12)), d.num_key("suggest.spacing", 30));
+    suggest(static_cast<int>(d.num_key(spawn_input("suggest.count"), 12)),
+            d.num_key(spawn_input("suggest.spacing"), 30));
   }
-  if (const std::string s = d.get("accept.request"); s != d.seen_accept) {
+  if (const std::string s = d.get(spawn_input("accept.request")); s != d.seen_accept) {
     d.seen_accept = s;
     accept();
   }
-  if (const std::string s = d.get("clear.request"); s != d.seen_clear) {
+  if (const std::string s = d.get(spawn_input("clear.request")); s != d.seen_clear) {
     d.seen_clear = s;
     clear();
   }

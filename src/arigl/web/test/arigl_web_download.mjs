@@ -34,8 +34,10 @@ if (!CHROME) {
 const WEB = fileURLToPath(new URL('..', import.meta.url)); // src/arigl/web
 
 // The stand-in module: it runs the loader's preRun (the env, and the Python zip written into a
-// file system it fakes), records the sizes it was handed, and says it is running, as arigl does
-// once its document is loaded.
+// file system it fakes), records the sizes it was handed, says a step of its load
+// (ariadneLoading, as arigl does while it reads a document and builds its scene: the loading
+// screen shows it), and says it is running, as arigl does once its first frame is drawn (the
+// screen goes).
 const FAKE_JS = `(() => {
   const M = window.Module;
   window.ENV = {};
@@ -43,7 +45,12 @@ const FAKE_JS = `(() => {
   for (const f of M.preRun) f();
   window.__wasm = M.wasmBinary ? M.wasmBinary.length : -1;
   if (M.onRuntimeInitialized) M.onRuntimeInitialized();
+  const overlay = document.getElementById('overlay');
+  M.ariadneLoading('Building the scene: land');
+  window.__loading = {status: document.getElementById('status').textContent,
+                      shown: !overlay.classList.contains('hidden')};
   M.ariadneRunning();
+  window.__loading.after = overlay.classList.contains('hidden');
 })();`;
 // The page: arigl-web.html with its script tag naming the stand-in.
 const PAGE = fs.readFileSync(path.join(WEB, 'arigl-web.html'), 'utf8').replace(
@@ -62,6 +69,14 @@ const CSP = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src
 // (the first request breaks off at a third, the rest are whole), 'always' (every request breaks
 // off at a third) or 404. Each request is counted, with whether it asked past the cache (Chrome's
 // cache: 'reload' sends Pragma: no-cache).
+//
+// A request that breaks off sends its third, waits BREAK_AFTER, then closes the connection. Chrome
+// drops the bytes a page has not read yet once it sees the connection fail, so a close that comes
+// with the bytes leaves the page with none of them whenever its main thread is busy for a moment
+// as they arrive (a loaded machine): the page then says the file broke off, with no size. On a
+// real network a page reads the bytes as they come, well before the connection drops; the wait
+// gives it that time. A FIN instead of the close does not help: the bytes are lost in Chrome.
+const BREAK_AFTER = 1000; // ms
 let mode = {};
 let hits = {};
 function serveBlob(name, body, req, res) {
@@ -81,7 +96,8 @@ function serveBlob(name, body, req, res) {
     res.end(body);
     return;
   }
-  res.write(body.subarray(0, body.length / 3), () => res.socket.destroy());
+  res.write(body.subarray(0, body.length / 3),
+            () => setTimeout(() => res.socket.destroy(), BREAK_AFTER));
 }
 
 const server = http.createServer((req, res) => {
@@ -147,8 +163,8 @@ async function run(url) {
   while (Date.now() < until) {
     const m = await send('Runtime.evaluate', {returnByValue: true, expression:
         'JSON.stringify(window.ariadneWeb ? {state: ariadneWeb.state, wasm: window.__wasm,' +
-        ' zip: window.__zip || null, status: document.getElementById("status").textContent} :' +
-        ' null)'});
+        ' zip: window.__zip || null, loading: window.__loading || null,' +
+        ' status: document.getElementById("status").textContent} : null)'});
     const s = m.result && m.result.result ? m.result.result.value : null;
     v = s ? JSON.parse(s) : null;
     if (v && v.state !== 'loading') break;
@@ -159,8 +175,12 @@ async function run(url) {
   return v || {state: 'timeout', status: ''};
 }
 
+// Ran: both files handed over, the load's step shown on the loading screen, and the screen gone
+// once it ran.
 const ran = v => v.state === 'running' && v.wasm === WASM.length && v.zip &&
-                 v.zip.size === ZIP.length && v.zip.path === '/py/lib/python312.zip';
+                 v.zip.size === ZIP.length && v.zip.path === '/py/lib/python312.zip' &&
+                 v.loading && v.loading.status === 'Building the scene: land' && v.loading.shown &&
+                 v.loading.after;
 const cases = [
   {
     name: 'a clean download starts the module with both files',
@@ -205,7 +225,8 @@ for (const c of cases) {
   if (!ok) failures++;
   console.log(`${ok ? 'PASS' : 'FAIL'}  ${c.name}`);
   if (!ok) console.log(`      state=${v.state} status=${JSON.stringify(v.status)} ` +
-                       `hits=${JSON.stringify(hits)} wasm=${v.wasm} zip=${JSON.stringify(v.zip)}`);
+                       `hits=${JSON.stringify(hits)} wasm=${v.wasm} zip=${JSON.stringify(v.zip)} ` +
+                       `loading=${JSON.stringify(v.loading)}`);
 }
 
 // Close Chrome over its browser DevTools socket, which stops every process it started.

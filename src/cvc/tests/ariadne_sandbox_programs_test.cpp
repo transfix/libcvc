@@ -27,6 +27,8 @@
 //   - 5.4 a nested load:'s links behave the same out of process as in: its module reads through
 //     them, the shell's writes to their targets reach it, and writes through them land where they
 //     land in process, with nothing refused;
+//   - SH17d-11 the action caps it asks for itself are a request, held to what the shell allows, as
+//     in process, and it asks for nobody else's;
 //   - SH17d-5 its rasters are painted there and shown here, at the token they have in process;
 //   - SH17d-7c its streams are the shell's, opened at its calls: fed and drawn here, read by
 //     stream-info there, with nothing of them in its state; bounded; closed when its process stops
@@ -265,6 +267,26 @@ struct Shell {
       return "timed out";
     return how;
   }
+  // What a wait on its programs has and lacks: its status, its init:'s write, its ticks, its
+  // process (after a restart from `first`, whether another one runs it, and both states), and what
+  // the feed says.
+  std::string programs_now(const std::shared_ptr<ca::SandboxProcess> &first = nullptr) {
+    const std::shared_ptr<ca::SandboxProcess> now = process();
+    std::string out = "status " + status() + " (" + error() + "), ran '" + val(app, sub + ".ran") +
+                      "', ticks '" + val(app, sub + ".ticks") + "', ";
+    if (!now)
+      out += "no process";
+    else
+      out += std::string(!first         ? "its process "
+                         : now == first ? "still the first process "
+                                        : "a new process ") +
+             ca::sandbox_state_name(now->state());
+    if (first)
+      out += ", the first " + std::string(ca::sandbox_state_name(first->state()));
+    for (const cvc::notification_entry &e : cvc::notifications(app))
+      out += "\n  feed: " + e.text;
+    return out;
+  }
   // The shell's own processes under the application's scope.
   std::size_t shell_processes_in_app() {
     std::size_t n = 0;
@@ -393,13 +415,14 @@ TEST_F(Programs, EverySH12RefusalHoldsWithTheSameText) {
       "(save-url \"https://x.org/a.png\")",
       "(fullscreen)",
       "(spawn-isolated \"1\")",
+      "(spawn-isolated-opts (dict) \"1\")",
       "(msg-recv \"oidc#txwtf\")",
       "(msg-send \"/everyone\" \"x\")",
       "(await (dict \"__future__\" \"ari#1:shell#key\"))",
       "(msg-recv (dict \"__future__\" \"ui.shell.channels.secret\"))",
       "(with-lock \"/shell.lock\" (state-set \"held\" 1))",
       "(raise (ValueError (json-encode (list (has? \"data-load\") (has? \"notify\")"
-      " (has? \"spawn-isolated\")))))",
+      " (has? \"spawn-isolated\") (has? \"spawn-isolated-opts\")))))",
       "(begin (set i 0) (while (< i 100) (spawn \"(while t (await #f))\") (set i (+ i 1))))",
   };
   const auto outcomes = [&](bool own) {
@@ -428,7 +451,7 @@ TEST_F(Programs, EverySH12RefusalHoldsWithTheSameText) {
   ASSERT_EQ(in.size(), out.size());
   for (std::size_t i = 0; i < in.size(); ++i) {
     EXPECT_EQ(in[i], out[i]) << (i < programs.size() ? programs[i] : "a process verb");
-    EXPECT_TRUE(contains(in[i], "PermissionError") || contains(in[i], "[false,true,false]"))
+    EXPECT_TRUE(contains(in[i], "PermissionError") || contains(in[i], "[false,true,false,false]"))
         << "a refusal: " << in[i];
   }
 }
@@ -817,6 +840,193 @@ root:
   ASSERT_TRUE(s.pump_until(shown));
 }
 
+// SH17d-8 (coordinator 2026-12-19) init: runs to run_init's caps (10M steps, 5 s) and draws on no
+// frame budget, in its process as in the shell's. One that needs more steps than a frame has (a
+// document from a file's 20000) runs to its end and is never held; one that never ends is stopped
+// at those caps, and says so in the same words, both ways. The busy one is sized in steps, several
+// frames' worth and no more, so a slow debug build on a loaded runner ends it far inside run_init's
+// 5 s too (60000 turns, near a million steps, went past it there). The endless one
+// ends on whichever cap comes first, and the test asks only that it ended.
+TEST_F(Programs, ItsInitRunsToRunInitsCapsAsInTheShellsProcess) {
+  const std::uint64_t frame = ca::Runtime::default_mount_budget("file:").steps;
+  ASSERT_GT(frame, 0u);
+  // A turn of its loop is 16 steps: frame / 3 turns is about five frames' steps.
+  const std::string busy = "meta: { name: Busy, min_libcvc: \"0.0.0\" }\n"
+                           "init: |\n"
+                           "  (set i 0)\n"
+                           "  (while (< i " +
+                           std::to_string(frame / 3) +
+                           ") (set i (+ i 1)))\n"
+                           "  (state-set \"steps\" (step-count))\n"
+                           "  (state-set \"ran\" 1)\n"
+                           "root:\n  - text: busy\n";
+  const std::string endless = "meta: { name: Endless, min_libcvc: \"0.0.0\" }\n"
+                              "init: |\n"
+                              "  (set i 0)\n"
+                              "  (while 1 (set i (+ i 1)))\n"
+                              "root:\n  - text: endless\n";
+  const std::string stopped = "ari: mount init at 'ui.shell.includes.boxed': ari: init: script did "
+                              "not complete normally";
+  for (const bool own : {false, true}) {
+    SCOPED_TRACE(own ? "in its own process" : "in the shell's");
+    {
+      Shell s(dir / (own ? "busy_own" : "busy_here"), own);
+      s.load();
+      ASSERT_TRUE(s.open(busy)) << s.status() << ": " << s.error();
+      ASSERT_TRUE(s.pump_until([&] { return val(s.app, s.sub + ".ran") == "1"; }));
+      const std::uint64_t steps = std::stoull("0" + val(s.app, s.sub + ".steps"));
+      EXPECT_GT(steps, 2 * frame) << "more than a frame's steps";
+      EXPECT_LT(steps, 10 * frame) << "and several frames', not millions";
+      EXPECT_EQ(s.process() != nullptr, own);
+      bool found = false;
+      for (const ca::Runtime::MountState &m : s.rt().mounts())
+        if (m.scope == s.sub) {
+          found = true;
+          EXPECT_FALSE(m.held) << "its init: is on no frame budget";
+          EXPECT_EQ(m.holds, 0u);
+        }
+      EXPECT_TRUE(found);
+      EXPECT_FALSE(posted(s.app, "did not complete"));
+    }
+    {
+      Shell s(dir / (own ? "endless_own" : "endless_here"), own);
+      s.load();
+      const fs::path doc = write_doc(s.dir, "apps/boxed.ari", endless);
+      cvc::state::instance(s.app)("ui.shell.apps.boxed.uri").value(doc.generic_string());
+      EXPECT_TRUE(s.pump_until([&] { return posted(s.app, stopped); }, 60000))
+          << "stopped at run_init's caps, as in the shell's process";
+    }
+  }
+}
+
+// SH17d-8 (coordinator 2026-12-19, Joe can say no) its program closes its own window and picks its
+// own tab set's tab, in its process as in the shell's: the last write the shell applies wins. In
+// its process, a window its document does not give, and another leaf of its own window's, stay
+// the shell's.
+TEST_F(Programs, ItsOwnWindowsOpenAndTabAreItsAsInTheShellsProcess) {
+  const std::string doc = R"(meta: { name: Windows, min_libcvc: "0.0.0" }
+root:
+  - window: Main window
+    id: main
+    children:
+      - tabs: Pages
+        id: pages
+        options: [One, Two]
+)";
+  for (const bool own : {false, true}) {
+    SCOPED_TRACE(own ? "in its own process" : "in the shell's");
+    Shell s(dir / (own ? "own" : "here"), own);
+    s.load();
+    ASSERT_TRUE(s.open(doc)) << s.status() << ": " << s.error();
+    EXPECT_EQ(s.process() != nullptr, own);
+    // The shell's values first (as drawing seeds them; this backend draws no window's body).
+    const std::string tree = s.sub + ".tree.";
+    cvc::state::instance(s.app)(tree + "main.open").value("1");
+    cvc::state::instance(s.app)(tree + "pages.tab").value("One");
+    s.frame();
+    ASSERT_EQ(s.run(R"((state-set "tree.main.open" 0) (state-set "tree.pages.tab" "Two"))"), "");
+    EXPECT_TRUE(s.pump_until([&] {
+      return val(s.app, tree + "main.open") == "0" && val(s.app, tree + "pages.tab") == "Two";
+    })) << val(s.app, tree + "main.open")
+        << " " << val(s.app, tree + "pages.tab");
+    if (!own)
+      continue;
+    const ca::SandboxReplica *r = s.rt().sandbox_replica(s.sub);
+    ASSERT_TRUE(r);
+    EXPECT_EQ(r->stats().refused, 0u) << r->stats().last_refusal;
+    ASSERT_EQ(s.run(R"((state-set "tree.other.open" 0) (state-set "tree.main.raise" 1))"), "");
+    EXPECT_TRUE(s.pump_until([&] {
+      const ca::SandboxReplicaStats st = r->stats();
+      const auto it = st.refused_by.find("a key the shell owns (tree)");
+      return it != st.refused_by.end() && it->second == 2;
+    })) << r->stats().last_refusal;
+    EXPECT_EQ(val(s.app, tree + "other.open"), "");
+    EXPECT_NE(val(s.app, tree + "main.raise"), "1");
+  }
+}
+
+// SH17d-11 the action caps it asks for itself (its own ariadne.limits.action_max_*, ARIADNE_SPEC.md
+// 7.5) count as they do in the shell's process: once the shell lets it set them, up to the shell's
+// most, and never past the shell's own. It writes nobody else's: another application's, the root's
+// or the shell's leaves for it. The loop fits in 5000 steps and not in 100 (as in
+// AriadneMounts.AnEntrysActionCapsAreItsOuterDocumentsToGive); time is no cap here.
+TEST_F(Programs, ItsOwnActionCapsAreARequestAsInTheShellsProcess) {
+  const std::string loop =
+      "(begin (set i 0) (while (< i 200) (set i (+ i 1))) (state-set \"r\" (str i)))";
+  const std::string caps = ".ariadne.limits.";
+  std::map<bool, std::vector<std::string>> attempts; // how its writes elsewhere ended, each way
+  for (const bool own : {false, true}) {
+    SCOPED_TRACE(own ? "in its own process" : "in the shell's");
+    Shell s(dir / (own ? "own" : "here"), own);
+    s.load();
+    cvc::state &t = cvc::state::instance(s.app);
+    const std::string root = "ariadne.limits.action_max_steps";
+    const std::string leaf = "ui.shell.apps.boxed.limits.action_max_steps";
+    const std::string most = "ui.shell.apps.boxed.limits.own_max.action_max_steps";
+    t(root).value(std::string("0"));
+    t(leaf).value(std::string("100"));
+    ASSERT_TRUE(s.open()) << s.status() << ": " << s.error();
+    ASSERT_EQ(s.process() != nullptr, own);
+    // Its program asks for `value`: whether that reached the shell's tree.
+    const auto asks = [&](const std::string &cap, const std::string &value) {
+      EXPECT_EQ(s.run("(state-set \"ariadne.limits." + cap + "\" \"" + value + "\")"), "") << cap;
+      const bool there = s.pump_until([&] { return val(s.app, s.sub + caps + cap) == value; });
+      EXPECT_TRUE(there) << cap << "='" << val(s.app, s.sub + caps + cap) << "', not '" << value
+                         << "'";
+      return there;
+    };
+    const auto killed = [&] { return contains(s.run(loop), "max_steps_exceeded"); };
+    const auto finishes = [&] { return s.run(loop).empty(); };
+
+    EXPECT_TRUE(killed()) << "the shell's 100";
+    ASSERT_TRUE(asks("action_max_steps", "5000"));
+    EXPECT_TRUE(killed()) << "asked, and not allowed to set it";
+    t(most).value(std::string("6000"));
+    EXPECT_TRUE(finishes()) << "allowed up to 6000, its 5000 count";
+    ASSERT_TRUE(asks("action_max_steps", "100"));
+    EXPECT_TRUE(killed()) << "its own 100";
+    ASSERT_TRUE(asks("action_max_steps", "0"));
+    EXPECT_TRUE(finishes()) << "no cap asked: the 6000";
+    ASSERT_TRUE(asks("action_max_steps", ""));
+    EXPECT_TRUE(killed()) << "nothing asked: the shell's 100 again";
+
+    // A request above the most does not raise it, nor does one above the shell's own cap.
+    t(most).value(std::string("100"));
+    for (const char *more : {"5000", "0"}) {
+      ASSERT_TRUE(asks("action_max_steps", more));
+      EXPECT_TRUE(killed()) << more << ", held to the most, 100";
+    }
+    t(most).value(std::string("6000"));
+    t(root).value(std::string("100"));
+    ASSERT_TRUE(asks("action_max_steps", "5000"));
+    EXPECT_TRUE(killed()) << "the shell has 100 itself";
+    t(root).value(std::string("0"));
+    EXPECT_TRUE(finishes());
+
+    // The other two reach the shell the same way.
+    ASSERT_TRUE(asks("action_max_time", "5"));
+    ASSERT_TRUE(asks("action_max_memory", "1048576"));
+    if (const ca::SandboxReplica *r = own ? s.rt().sandbox_replica(s.sub) : nullptr)
+      EXPECT_EQ(r->stats().refused, 0u) << r->stats().last_refusal;
+
+    // Nobody else's: another application's request, its own most and leaf, and the root's.
+    const fs::path other = write_doc(s.dir, "apps/other.ari", kBoxed);
+    t("ui.shell.apps.other.uri").value(other.generic_string());
+    ASSERT_TRUE(s.pump_until([&] { return val(s.app, "ui.shell.apps.other.status") == "open"; }))
+        << val(s.app, "ui.shell.apps.other.error");
+    for (const std::string &key :
+         {std::string("ui.shell.includes.other.ariadne.limits.action_max_steps"),
+          std::string("ui.shell.apps.other.limits.own_max.action_max_steps"), most, leaf, root}) {
+      const std::string before = val(s.app, key);
+      attempts[own].push_back(s.run("(state-set \"/" + key + "\" \"77\")"));
+      for (int i = 0; i < 20; ++i)
+        s.frame();
+      EXPECT_EQ(val(s.app, key), before) << key;
+    }
+  }
+  EXPECT_EQ(attempts[false], attempts[true]) << "ended the same way in both";
+}
+
 // 4.3: where its program cannot park (a generator's body), a host verb says it needs the shell.
 TEST_F(Programs, ACallWhereItCannotParkSaysItNeedsTheShell) {
   Shell s(dir, true);
@@ -854,7 +1064,8 @@ TEST_F(Programs, ARestartRunsItAgainInANewProcessAndNeverHere) {
   Shell s(dir, true);
   s.load();
   ASSERT_TRUE(s.open()) << s.status() << ": " << s.error();
-  ASSERT_TRUE(s.pump_until([&] { return std::atoi(val(s.app, s.sub + ".ticks").c_str()) > 3; }));
+  ASSERT_TRUE(s.pump_until([&] { return std::atoi(val(s.app, s.sub + ".ticks").c_str()) > 3; }))
+      << s.programs_now();
   const auto first = s.process();
   ASSERT_TRUE(first);
   cvc::state::instance(s.app)(s.sub + ".note").value("before");
@@ -864,8 +1075,7 @@ TEST_F(Programs, ARestartRunsItAgainInANewProcessAndNeverHere) {
     here = std::max(here, s.shell_processes_in_app());
     return s.process() && s.process() != first && val(s.app, s.sub + ".ran") == "1" &&
            std::atoi(val(s.app, s.sub + ".ticks").c_str()) > 3;
-  })) << s.status()
-      << ": " << s.error();
+  })) << s.programs_now(first);
   EXPECT_EQ(here, 0u) << "nothing of it ran in the shell's process";
   EXPECT_EQ(first->state(), ca::SandboxState::stopped);
   EXPECT_EQ(val(s.app, s.sub + ".note"), "") << "its state went with the restart";

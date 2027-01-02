@@ -1,0 +1,73 @@
+# The built-in theme `default`: today's look on every backend (docs/roadmap/ARIADNE_THEMES.md 7.1).
+# ImGui's own StyleColorsDark and StyleColorsLight, the main window's colour behind them, the
+# tray's tones, and the terminals' fixed colours. It is `native`: a host keeps its own look and
+# applies only what a theme built on this one or the user changes (5.2). ui_theme.cpp compiles the
+# same values in (default_ui_theme), and ariadne_ui_theme_test checks that the two agree.
+meta:
+  name: Default
+  description: "Today's look: ImGui's own dark and light styles, and a terminal's own colours"
+  author: libcvc
+  min_libcvc: 4.0.22
+
+theme:
+  license: LGPL-2.1-only
+  native: true
+  default_variant: dark
+  variants:
+    dark:
+      colors:
+        background: "#171a1f"
+        surface: "#0f0f0ff0"
+        raised: "#141414f0"
+        title: "#0a0a0a"
+        title_active: "#294a7a"
+        text: "#ffffff"
+        muted: "#808080"
+        border: "#6e6e8080"
+        control: "#294a7a8a"
+        accent: "#4296fa"
+        on_accent: "#ffffff"
+        selection: "#4296fa59"
+        focus: "#4296fa"
+        link: "#4296fa"
+        info: "#408cf0"
+        warning: "#eba028"
+        error: "#e14040"
+        on_info: "#ffffff"
+        on_warning: "#ffffff"
+        on_error: "#ffffff"
+        scrim: "#cccccc59"
+      terminal: &today
+        # What FTXUI draws today: links cyan, code runs on grey 23, a lit card on dark grey, the
+        # tray's tones blue, yellow and red, the notice black on yellow; every other role in the
+        # terminal's own colours. The chart's slots are their nearest of the 16, as FTXUI draws
+        # them.
+        ansi: { title: default, title_active: default, muted: default, border: default,
+                control: default, accent: default, on_accent: default, selection: bright_black,
+                focus: default, link: cyan, info: blue, success: default, warning: yellow,
+                error: red, on_info: white, on_success: default, on_warning: black,
+                on_error: white, code: "237", scrim: default }
+    light:
+      colors:
+        background: "#e0e0e0"
+        surface: "#f0f0f0"
+        raised: "#fffffffa"
+        title: "#f5f5f5"
+        title_active: "#d1d1d1"
+        text: "#000000"
+        muted: "#999999"
+        border: "#0000004d"
+        control: "#ffffff"
+        accent: "#4296fa"
+        on_accent: "#000000"
+        selection: "#4296fa59"
+        focus: "#4296facc"
+        link: "#4296fa"
+        info: "#408cf0"
+        warning: "#eba028"
+        error: "#e14040"
+        on_info: "#ffffff"
+        on_warning: "#ffffff"
+        on_error: "#ffffff"
+        scrim: "#33333359"
+      terminal: *today

@@ -8,9 +8,15 @@
 // grants the page the clipboard (Browser.grantPermissions, as a user's "Allow" does), and then:
 //
 //   1. right-clicks the text, and its menu's Copy puts the text on the clipboard;
-//   2. right-clicks the field, and its menu's Paste reads the clipboard
-//      (navigator.clipboard.readText) and puts what it read in the field, which Enter commits;
-//   3. its Cut takes the field's text to the clipboard and out of the field;
+//   2. right-clicks the field, and the page puts its editor (a transparent textarea) under the
+//      pointer, holding the field's text and selection, with the focus, for the browser's own
+//      menu, and no menu of ours opens. A headless Chrome shows no menu, so Ctrl+V, X, A and C
+//      with their editing commands stand in for its Paste, Cut, Select all and Copy, which run the
+//      same commands: the field takes what Paste, Cut and Select all did to the editor, and Copy
+//      and Cut put the selection on the clipboard;
+//   3. the field's own menu, opened by the keys (Shift+F10, the field being edited): its Paste
+//      reads the clipboard (navigator.clipboard.readText) and puts what it read in the field,
+//      which Enter commits, and its Cut takes the field's text to the clipboard and out of it;
 //   4. with the read refused (the permission denied), Paste puts the focus in the field, and
 //      Ctrl+V still pastes there: its keydown is left to the browser (SDL would cancel it), so the
 //      browser's own paste event comes, and the field takes its text;
@@ -199,6 +205,30 @@ const key = async (k, code, vk, modifiers = 0, commands = []) => {
   await sleep(250);
 };
 const enter = () => key('Enter', 'Enter', 13);
+// FN with a modifier held, pressed and released as keys of their own (SDL takes the modifiers
+// from their own key events, not from another key's).
+const holding = async (k, code, vk, bit, fn) => {
+  await page.send('Input.dispatchKeyEvent', {type: 'rawKeyDown', key: k, code, modifiers: bit,
+                                             windowsVirtualKeyCode: vk});
+  await sleep(60);
+  const r = await fn();
+  await page.send('Input.dispatchKeyEvent', {type: 'keyUp', key: k, code,
+                                             windowsVirtualKeyCode: vk});
+  await sleep(250);
+  return r;
+};
+const shift = fn => holding('Shift', 'ShiftLeft', 16, 8, fn);
+// Ctrl with a letter whose key binding is the editing command COMMAND (copy, cut, paste,
+// selectAll), as a user's Ctrl+C, X, V or A: the same command the browser's menu item runs.
+const ctrlKey = (letter, command) => holding('Control', 'ControlLeft', 17, 2, () =>
+    key(letter, 'Key' + letter.toUpperCase(), letter.toUpperCase().charCodeAt(0), 2, [command]));
+// Select the last N characters of the field being edited: End, then Shift+Left N times.
+const selectLast = async n => {
+  await key('End', 'End', 35);
+  await shift(async () => {
+    for (let i = 0; i < n; ++i) await key('ArrowLeft', 'ArrowLeft', 37, 8);
+  });
+};
 // Ctrl+V as a user's: Ctrl down, V with the browser's paste command, both up. Returns what the
 // page saw of V's keydown (whether it was cancelled).
 const ctrlV = async () => {
@@ -218,11 +248,30 @@ const printed = () => evaluate('JSON.stringify(window.__out)')
                           .then(s => JSON.parse(s).map(l => l.replace(/^"(.*)"$/, '$1')));
 const clipboard = () => evaluate('navigator.clipboard.readText()', true);
 
-// Right-click at (x, y), then walk the pointer down the menu that opened there until WANT(arm)
-// holds for the item under it: where to click it, or null when no menu item there does.
+// The page's editor that a right press over a field puts under the pointer, for the browser's own
+// menu (cvc::gl::clipboard::Field), or null when none is up: its element, text and selection
+// (UTF-16), whether it has the focus, where it is, whether its contextmenu came, and whether the
+// page says the press was taken for its field.
+const editor = () => evaluate(`JSON.stringify((() => {
+  const C = window.__cvcglClip, ed = C && C.ed;
+  if (!ed) return null;
+  const el = ed.el, r = el.getBoundingClientRect();
+  return {tag: el.tagName, type: el.type, value: el.value, a: el.selectionStart,
+          b: el.selectionEnd, focused: document.activeElement === el,
+          rect: [r.left, r.top, r.right, r.bottom], menu: ed.menu, taken: C.taken === ed.id};
+})())`).then(s => JSON.parse(s));
+
+// Right-click at (x, y) (with KEYS: a click into the field there, then Shift+F10, which opens the
+// menu of a field being edited), then walk the pointer down the menu that opened there until
+// WANT(arm) holds for the item under it: where to click it, or null when no menu item there does.
 const seen = []; // what each probe found armed, for a failure's message
-async function menuItem(x, y, want) {
-  await click(x, y, 'right');
+async function menuItem(x, y, want, keys = false) {
+  if (keys) {
+    await click(x, y);
+    await shift(() => key('F10', 'F10', 121, 8));
+  } else {
+    await click(x, y, 'right');
+  }
   const found = new Set();
   for (let dy = 4; dy < 160; dy += 3) {
     await move(x + 24, y + dy);
@@ -262,20 +311,102 @@ try {
     step((await clipboard()) === 'copy me', 'Copy puts the text on the clipboard');
   }
 
-  // 2. The field's Paste, through navigator.clipboard.readText().
-  await evaluate('navigator.clipboard.writeText("from the clipboard")', true);
-  const field = await find(a => a.paste === true);
-  step(!!field, 'a right-click on the field opens a menu with Paste');
+  // 2. A right-click on the field puts the page's editor under the pointer, with the field's text
+  // and selection, and the browser's own menu opens over it (none in a headless Chrome): its
+  // items run the browser's editing commands there, as Ctrl+C, X, V and A do, which stand in
+  // for them below. The field's row: the first whose right-click puts the editor there.
+  let row = 0;
+  for (let y = 62; y < 220 && !row; y += 8) {
+    await click(X, y, 'right');
+    if (await editor()) row = y;
+    await key('Escape', 'Escape', 27); // a key of the canvas's: the editor goes
+  }
+  step(row > 0, 'a right-click on the field puts the page\'s editor there');
+  const field = row ? {row} : null;
   if (field) {
-    await click(field.at.x, field.at.y);
-    await sleep(1000);
-    await enter();
-    const out = await until('the field commits', async () =>
-      (await printed()).find(l => l.startsWith('name=')), 10000).catch(() => null);
-    step(out === 'name=from the clipboard', `Paste puts what the clipboard holds in it: ${out}`);
+    const FX = X + 120; // inside the field, right of its text
+    await evaluate('navigator.clipboard.writeText("hello world")', true);
+    await click(FX, row);
+    await ctrlV();
+    await selectLast(5); // "world"
+    await click(FX, row, 'right');
+    let ed = await editor();
+    step(!!ed && ed.tag === 'TEXTAREA' && ed.value === 'hello world' && ed.a === 6 && ed.b === 11 &&
+             ed.focused && ed.menu && ed.taken,
+         'the editor holds the field\'s text and selection, and has the focus: ' +
+             JSON.stringify(ed));
+    step(!!ed && ed.rect[0] <= FX && FX <= ed.rect[2] && ed.rect[1] <= row && row <= ed.rect[3],
+         'it is under the pointer');
+    let ours = false; // no menu of ours: no Cut, Copy or Paste item arms under the pointer
+    for (let dy = 4; dy < 100 && !ours; dy += 6) {
+      await move(FX + 24, row + dy);
+      const a = await armed();
+      ours = !!a && (a.paste === true || a.copy !== null);
+    }
+    step(!ours, 'and no menu of ours opens');
 
-    // 3. Its Cut: the whole text (nothing selected) to the clipboard, and out of the field.
-    const cut = await menuItem(X, field.row, a => a.copy === 'from the clipboard');
+    // Paste over "world": the browser's paste event, whose text the field takes; Enter writes it.
+    await evaluate('navigator.clipboard.writeText("there")', true);
+    await ctrlKey('v', 'paste');
+    await sleep(500);
+    step(!(await editor()), 'after its Paste the editor goes');
+    await enter();
+    let out = await until('the field commits', async () =>
+      (await printed()).find(l => l.startsWith('name=')), 10000).catch(() => null);
+    step(out === 'name=hello there', `its Paste goes into the field: ${out}`);
+
+    // Cut "there": the browser cuts it from the editor to the clipboard; the field takes the rest.
+    await click(FX, row);
+    await selectLast(5);
+    await click(FX, row, 'right');
+    ed = await editor();
+    step(!!ed && ed.a === 6 && ed.b === 11,
+         `the editor has the new selection: ${JSON.stringify(ed)}`);
+    await ctrlKey('x', 'cut');
+    await sleep(500);
+    await enter();
+    await sleep(500);
+    step((await printed()).at(-1) === 'name=hello ',
+         `its Cut takes the selection out of the field: ${(await printed()).at(-1)}`);
+    step((await clipboard()) === 'there', 'and puts it on the clipboard');
+
+    // Select all, then Copy: the field selects all of it, and the next editor holds that.
+    await click(FX, row, 'right');
+    ed = await editor();
+    step(!!ed && ed.a === 6 && ed.b === 6,
+         `a field not being edited: the cursor after its text: ${JSON.stringify(ed)}`);
+    await ctrlKey('a', 'selectAll');
+    await sleep(500);
+    await click(FX, row, 'right');
+    ed = await editor();
+    step(!!ed && ed.a === 0 && ed.b === 6,
+         `its Select all selects the field: ${JSON.stringify(ed)}`);
+    await evaluate('navigator.clipboard.writeText("before")', true);
+    await ctrlKey('c', 'copy');
+    await sleep(500);
+    step((await clipboard()) === 'hello ', `its Copy copies the selection: ${await clipboard()}`);
+    step(!(await editor()), 'after its Copy the editor goes');
+    await enter();
+    await sleep(500);
+    step((await printed()).at(-1) === 'name=hello ', 'and the field is as it was');
+
+    // 3. The field's own menu is still there by the keys (Shift+F10, as the field is edited), and
+    // its Paste reads the clipboard through navigator.clipboard.readText().
+    await evaluate('navigator.clipboard.writeText("from the clipboard")', true);
+    const paste = await menuItem(FX, row, a => a.paste === true, true);
+    step(!!paste, 'Shift+F10 in the field opens our menu with Paste');
+    if (paste) {
+      await click(paste.x, paste.y);
+      await sleep(1000);
+      await enter();
+      await sleep(500);
+      out = (await printed()).at(-1);
+      step(out === 'name=hello from the clipboard',
+           `its Paste puts what the clipboard holds: ${out}`);
+    }
+
+    // Its Cut: the whole text (nothing selected) to the clipboard, and out of the field.
+    const cut = await menuItem(FX, field.row, a => a.copy === 'hello from the clipboard', true);
     step(!!cut, 'its Cut copies the field\'s text');
     if (cut) {
       await click(cut.x, cut.y);
@@ -284,7 +415,7 @@ try {
       await sleep(500);
       const lines = await printed();
       step(lines[lines.length - 1] === 'name=', `and takes it out of the field: ${lines.at(-1)}`);
-      step((await clipboard()) === 'from the clipboard', 'Cut puts it on the clipboard');
+      step((await clipboard()) === 'hello from the clipboard', 'Cut puts it on the clipboard');
     }
 
     // 4. The read refused: the focus goes to the field, and Ctrl+V pastes there. The clipboard
@@ -292,7 +423,7 @@ try {
     // which one it took: a read the browser refused takes nothing.
     await evaluate('navigator.clipboard.writeText("not read")', true);
     await grant(false);
-    const refused = await menuItem(X, field.row, a => a.paste === true);
+    const refused = await menuItem(FX, field.row, a => a.paste === true, true);
     if (refused) {
       await click(refused.x, refused.y);
       await sleep(1000);

@@ -2,7 +2,9 @@
 
 *Design, 2026-12-19, at master 7f36b8ddf. Nothing here is built. Joe settled each question in
 section 10 as its recommended answer, (a), on 2026-12-19, and the design is written to those
-answers. Appendix A drafts the specification's text and appendix B the
+answers. Section 13 (2026-12-20) amends it on Joe's word: the chart widgets move onto the canvas
+(reopening Q8), rich text, and speed for games and sprites. Joe settled its questions, Q13 to Q20,
+as (a) on 2026-12-20. Appendix A drafts the specification's text and appendix B the
 schema's: each phase moves its part into [ARIADNE_SPEC.md](../ARIADNE_SPEC.md) and
 [`ari.v1.schema.json`](../../src/cvc/ariadne/schema/ari.v1.schema.json) as it builds it, not
 before (section 8 says why). Citations: spec §N is ARIADNE_SPEC.md, guide §N is
@@ -53,9 +55,9 @@ the terminal form of the fixed widgets (section 9).
 `Backend::tf_editor` in [`backend.h`](../../inc/cvc/ariadne/backend.h). The core reads state and
 hands each a parsed spec (`ChartSpec`, `HeatmapSpec`, `TfEditorInput`); the backend draws and
 returns an event. Their ImGui forms draw straight onto ImGui's window draw list:
-[`chart_imgui.cpp`](../../src/cvcGL/ariadne/chart_imgui.cpp) (543 lines),
-[`heatmap_imgui.cpp`](../../src/cvcGL/ariadne/heatmap_imgui.cpp) (253) and
-[`tf_editor_imgui.cpp`](../../src/cvcGL/ariadne/tf_editor_imgui.cpp) (1282), each inside an
+`chart_imgui.cpp` (543 lines; retired in CV8a),
+`heatmap_imgui.cpp` (253; retired in CV8b) and
+`tf_editor_imgui.cpp` (1282; retired in CV8c), each inside an
 `ImGui::InvisibleButton` that takes the pointer. Every other backend gets a text form from the base
 class (`chart_emit.cpp`, `heatmap_emit.cpp`), or for the transfer-function editor one composed of
 sliders and colour pickers.
@@ -163,8 +165,9 @@ under the pointer; the floor, the door and the name have `hit: none` (3.2).
 | `terminal:` | `picture` or `text`: what a terminal draws (3.6, section 6) | `picture` |
 | the common keys | `id:`, `tooltip:`, `visible_when:`, `repeat:`, `context_menu:`, the pointer handlers (spec §10.2) | |
 
-A canvas takes the keyboard nowhere in this design; a document that wants keys reads them with
-`on_key:` (spec §8.3).
+A document's canvas takes the keyboard nowhere in this design; a document that wants keys reads
+them with `on_key:` (spec §8.3). A fixed widget's canvas may (`CanvasSpec::focusable`, CV8b): a
+terminal heatmap's arrows move its cell, as they did before it was a canvas.
 
 ### 3.2 The display list
 
@@ -624,6 +627,9 @@ same raster and backend paths:
 The ImGui forms stay as they are in every case: moving them onto the canvas's primitives would
 churn three goldens for no visible change.
 
+*Reopened 2026-12-20:* Joe asked for all four graphics widgets on the canvas, ImGui included.
+Section 13.2 is the new design, and its Q13 replaces Q8.
+
 ## 10. Questions, settled
 
 Each question had a recommendation, (a). Joe settled all twelve as (a) on 2026-12-19 ("Take all
@@ -664,7 +670,8 @@ what was weighed.
 - **Q8. The fixed widgets.** (a) Not rebuilt; later draw `chart:`'s terminal form through the
   canvas's picture (CV7); `heatmap:` and `tf_editor:` stay (section 9). (b) Port all three's
   drawing onto the canvas's primitives. (c) Leave all three, terminal forms included.
-  **Settled: (a), Joe 2026-12-19: 'Take all recommended'.**
+  **Settled: (a), Joe 2026-12-19: 'Take all recommended'.** *Reopened 2026-12-20 by Joe's
+  request to move the chart widgets onto the canvas: Q13 (section 13.7) replaces it.*
 - **Q9. Tessellation.** (a) libcvc's own scanline sweep and coverage rasterizer (4.3), no new
   dependency. (b) mapbox's earcut (header-only, ISC), which handles holes but not self-crossing
   paths or `evenodd`. (c) libtess2 (SGI Free B), which handles all of it, as a new cvcpkg recipe.
@@ -721,6 +728,19 @@ rasterizer to RGBA8. Tests, `ariadne_canvas_geometry_test.cpp`:
    leaf never makes the reader take more than its caps allow.
 8. Two apps reading their own lists on two threads.
 
+*As built.* The primitives live in `canvas.h`, in canvas units (`canvas_prims_in_box` maps them
+to a box's px); CV2 puts them under `CanvasSpec`. They differ from 3.5's sketch in three ways. A
+`CanvasFill` keeps its outlines and rule, and a flat colour or a gradient whose `t` is affine in
+position, for the rasterizer, in place of `outline` and `edge_rgba`. Every stroke wider than 0 is
+outlined into a fill, so a `CanvasStroke` is a hairline, one px at any scale. A `CanvasImage`'s
+quad is its box; `canvas_image_placed` fits the picture into it once its size is known. The
+rasterizer leaves texts to its caller (a terminal draws them as cells), so no golden has a text.
+A gradient past 16 colours is a style leaf that does not parse: the fill keeps its default, with a
+warning. The goldens' lists are in `src/cvc/tests/canvas_cases.h`, which also seeds
+`fuzz_canvas_list`; the canvas sources build with `-ffp-contract=off` off MSVC, so a fused
+multiply-add cannot move a golden's pixel. 4.4's caps are as its table gives them: measuring them
+on llvmpipe and in the browser needs a backend that draws, so it moves to CV3 and CV4.
+
 **CV2, the widget in the core.** `Kind::Canvas` in the loader (after `heatmap` in
 `kBuiltinWidgetTypes`), `$defs/w_canvas` (appendix B), the spec's entry and §10.2's additions
 (appendix A), the guide's section with an example; `canvas_emit.cpp` (the cache of 4.1 and 4.2,
@@ -746,6 +766,44 @@ recording backend as `ariadne_heatmap_test.cpp` uses:
    past the caps is drawn up to them and the application keeps running; a list animated by one
    group `translate` a frame stays inside the gate's 2000 a frame.
 
+*As built (CV2, 2026-12-20).* The widget's options are `CanvasOptions` on the `Widget`; the
+backend gets a `CanvasSpec` and returns a `CanvasEvent`, whose default (`Backend::canvas`) is the
+text form, and `Backend::measure_text`, `canvas_text_size` and `text_rgb` give the builder the
+backend's text. `canvas_emit.cpp` keeps a `CanvasCache` an instance (its `id:`, else the walk's
+place), swept after 300 frames as the heatmap's: the names are read again on a write under
+`<bind>.shapes`, a shape only when a leaf of its own was written (or it follows a link: every
+frame), and the geometry is built again only when the list moved, the scale went past 2 either
+way, or the text style changed; a frame with none of these hands the backend the last geometry.
+The handlers' `event` carries what 3.7 lists, `parents` as a list, through `enqueue_fields` plus
+values, which an out-of-process handler gets across the pipe as it gets a table's row. A canvas
+takes its own `on_drag*:` (the generic ones are not also fired) and its tooltip; it takes
+`background:` (behind the shapes) and `context_menu:`, whose event is `on: canvas` with `shape`,
+`cx` and `cy` where it opened. `pick:` writes `.x`, `.y`, `.index` and `.href`, then the name;
+`pointer:` writes `.x`, `.y` and `.index`, then the name. A click on a text-form line picks its
+shape (at the box's middle in its units) and is not a hover. The schema's `view:` list is four
+numbers (its validator has no `prefixItems`); the loader checks that w and h are above 0.
+
+13.6 is in the Runtime. Before a drain's ticks, `ariadne.frame.index`, `.time` and `.dt` are
+written in the scope of the document and of each mount with an `on_tick:`; the first ticking
+frame is index 1 with time and dt 0, a document with no tick gets no clock, and a scope whose
+subtree was deleted gets nothing (the clock does not make it again).
+`ariadne.input.keys` is a JSON list text (`["Left","Space"]`) a program reads with `json-parse`,
+written in the same scopes when it changes, from `post_input`'s key-downs (not a repeat, not a key
+the host's UI took) and key-ups, at most 64. `Runtime::post_focus_lost()` lets every key go,
+posting each one's release to the document's `on_key:` and to the application its press went to
+(SH20, rule F6). arigl and arigl-web call it when SDL says their window lost the focus or the page
+was hidden (CV10's BK2); a terminal reports neither, so a key released in another window stays held
+there until it is pressed and released again. The gamepad's readings are state beside the keys,
+`ariadne.input.pad` ([ARIADNE_CANVAS_CV10.md](ARIADNE_CANVAS_CV10.md) 5.4). A mount's list follows
+the focus (SH20): it is written the held keys as its application starts to take key-downs (it has
+the focus and holds `delegate.keys`, no modal prompt but its own shows, and no text field outside
+it has the keyboard), then each change, and `[]` once as that stops
+([ARIADNE_SHELL_SH20.md](ARIADNE_SHELL_SH20.md), rule F7).
+
+Tests: `ariadne_canvas_test.cpp` (the widget, the loader, the text form, two apps on two threads,
+a `repeat:`, a mounted fragment, the context menu, and the clock and keys) and
+`ariadne_sandbox_canvas_test.cpp` (8), which builds only with sandbox processes.
+
 **CV3, terminals.** FTXUI and tvision draw the core's picture (section 6), its texts as cells, and
 map presses from cells. `ari.html` gets it with FTXUI. Tests: FTXUI's `render_to_string` with ANSI
 colours for a small canvas (a rectangle, a circle, a line and a text) against expected text, as
@@ -753,6 +811,76 @@ colours for a small canvas (a rectangle, a circle, a line and a text) against ex
 picture escapes (as `ariadne_term_graphics_test.cpp` checks pictures); a click on a cell over a
 shape fires `on_click:` with that shape; the picture is rasterized again only on a change (a
 counter); a mono terminal draws the text form.
+
+*As built (CV3, 2026-12-25).* `FtxuiBackend::canvas` draws it, and tvision's windows through it.
+- **Units.** A column is `cell_px_w` (8) px and a row as many px as keep a px square on the
+  terminal's cell (`cell_h × 8 / cell_w`: 16 on a nominal cell, 19.4 on a 7 × 17 one). The box is
+  `lround(w / 8)` columns by `lround(h / row)` rows, reported in `CanvasEvent::box_w`/`box_h`, and
+  the core now hits where the backend drew, through the spec's `view:` in that box
+  (`CanvasSpec::map_for`), not the box it asked for. A box is cut to 1024 cells a side, and with
+  Sixel to the cells whose px fit 4096 (512 × 256 on an 8 × 16 cell), its view kept. `measure_text`
+  is a column a character and a row high, and the text size a row over the line height 1.2. On a
+  nominal cell these are the px the other terminal widgets' `size:` uses (8 a column, 16 a row); on
+  a cell of another shape a canvas row is not 16 px.
+- **The picture** is the core's coverage rasterizer (`rasterize_canvas`) at the box's cells × (1 ×
+  2) for half-blocks, or at the cells' px for kitty, Sixel and iTerm, at most 4096 a side, with a
+  work budget of 2^24 a picture (cut short, it warns once). It is not published under a name as
+  section 6 drafted: the backend keeps it a canvas instance (its walk id), swept after 300 frames
+  unused, and draws it with its own node. It is rasterized again only when what it shows changed:
+  `revision`, the box, the mode, its pictures' generations or its background; and never in an
+  event's walk (`feed`), which reuses the last. `revision` is now `canvas_geometry_hash` of the
+  primitives, not a count: equal primitives give an equal hash, so a shape that follows a link is
+  read every frame but not rasterized again unless its value changed. Kitty's picture goes in tiles
+  of 16 cells and only the tiles whose pixels changed are sent again; Sixel's bitmap is encoded
+  again only when its pixels changed, though its bytes are written every frame.
+- **Cells nothing was drawn in** keep what is under the canvas: a canvas without `background:` is
+  transparent. In half-blocks a pixel is drawn where its coverage passes a quarter, in its own
+  colour; with real pixels a cell is drawn where any pixel of it does, so a shape's edge cell shows
+  black where the shape leaves it uncovered, unless the canvas has a background.
+- **Texts** are cells, built once a picture: each line on the row its middle falls in (moved down a
+  row if another line took it); runs bold, italic, code on grey 23, links underlined, and a run's
+  colour as RGB. The pointer on a text's cell (a press, a hover, a drag) is at the middle of the
+  line drawn there, so a line shorter than a row, or moved down, is hit as itself. The builder's
+  default text colour (`text_rgb`, a grey of 254) draws in the colour of what the canvas is in (the
+  terminal's own, a filled group's black or white); over the picture it is black or white by the
+  picture's brightness there, and code is white on its grey. Over the picture a text cell's
+  background is the picture's colour there. With real pixels the text's cells are left out of the
+  picture (kitty placeholders and Sixel's underlay skip them), so section 6's negative z-index and
+  its half-block fallback were not needed. A rotated text is drawn upright, though it is hit turned.
+- **The pointer** is its cell's middle in box px, or on a text's cell that text's own point there
+  (its line's middle, the cell's share of the piece). A press is `clicked` and `drag_started`, a
+  move while held `dragging`, the release `drag_ended`; it is over the canvas on its cells. The
+  label above them and the width its container gives the leaf past them are not the canvas: a press
+  there starts no gesture. A right press opens `context_menu:` with the shape under it. A hairline
+  is hit within the core's 3 px, under half a column here.
+- **`fill:`** takes the room of a window with a height of its own, from the frame before, as a
+  table's fill does, and across the width its layout gave it (its share of a grid's columns), for
+  which it asks the layout for `size:`'s width cut at the window's edge, so the room is never its
+  own last width; without one it keeps `size:`. The core now hands every backend `size:`'s box and
+  keeps the box drawn last only as the default view and the map, so a canvas whose window loses its
+  room gets its size back (before, the box it filled once stayed).
+- **Mono**, or `terminal: text`: the text form, as before.
+- **Speed.** `run()` now sleeps the frame period less the frame's own work, so a document reaches
+  its `fps`; a terminal game passes a higher `RunOptions::fps` than the idle default of 20.
+  `canvas_bench`'s `raster` case (Release, the median of 20 frames, on a workstation busy with other
+  builds, which made the `still` case 2.5 times its CV1b time): 4096 still shapes rasterize in 7.1
+  ms at 80 × 48 px (half-blocks on 80 × 24 cells), 24 ms at 800 × 480 (kitty, 10 × 20 px cells) and
+  76 ms at 1920 × 1080 (Sixel); a 10,000-instance sprite batch in 10, 58 and 168 ms. Mapping into px
+  takes 5 ms for the shapes and 0.2 ms for the batch. A canvas that did not change costs none of it.
+- `ari.html` gets it with FTXUI: the ari-wasm lane snapshots `src/ari/tests/canvas_terminal.ari`
+  under node, as the ctest `ari_canvas_terminal` does natively, and clicks its text.
+
+Tests: `ariadne_canvas_test.cpp`'s `AriadneCanvasTerminal` cases (half-blocks and texts against
+expected lines and colours, a press on a cell, the raster counter through hovers, events and an
+unchanged link, mono and `terminal: text`, styled runs in a tvision window, a tall text's lines
+where they are hit, two canvases of one label, tvision's window and its press, kitty's tiles, Sixel,
+a circle on a 7 × 17 cell, `fill:` in a window, two apps on their own threads, a right press's
+menu, only the cells being the canvas, a short line hit where it is drawn, the default text's
+colour, a huge size cut, `fill:` in percent columns and in a row cut at the window's edge), and
+the core's hit through a reported box, the revision through a link, `fill:`'s box going back to
+`size:` and a frame with no box hit in `size:`'s. The ctest `ariadne_canvas_test_no_color` runs the
+terminal cases again under `NO_COLOR`: a walk only an event drives takes the colour depth of the
+walk last drawn, not FTXUI's (a headless draw sets FTXUI's palette for its own walk only).
 
 **CV4, ImGui and the browser.** `canvas_imgui.cpp` (section 6). Tests: `cvcgl_imgui_canvas.cpp`
 (pixels sampled inside and outside shapes of each kind, a gradient's two ends, a hairline at two
@@ -764,6 +892,76 @@ browser: a document `app/canvas.ari` in `src/cvc/tests/data/ariadne_docset`
 and `src/arigl/web/test/arigl_web_canvas.mjs` in the arigl-web lane (headless Chrome: a click on a
 shape changes a text the page shows; ari's page shows the canvas's cells), with the new paths added
 to the lane's change filter in `ci.yml`.
+
+*As built (CV4, 2026-12-25).* `ImGuiBackend::canvas` (`canvas_imgui.cpp`) draws each primitive
+straight from canvas units to the screen, one affine a vertex (`spec.map_for` times the UI scale,
+plus the box's place), with no copy of the geometry: a fill's triangles by `PrimReserve` in chunks
+of 8192, then an antialiased one-px outline in its colour, which only an opaque fill gets (over a
+translucent one it drew a darker rim; a gradient's edge goes segment by segment, each in pieces of
+at most a 64th of the gradient's run, each piece in the colour at its middle: one colour a segment
+drew a long side across the gradient as a flat line); a hairline by `AddPolyline`, in pieces of
+16,000 points. An outline is cut
+where it turns by more than 60deg: ImGui joins a polyline's segments with a miter of up to ten
+half-widths, and a wide stroke's fill keeps its pieces' outlines (each segment's quad, each join's
+wedge), which turn back inside every curve and turn square where a quad's side meets its end, so
+drawn whole they threw spikes and nubs past the stroke (the golden showed them). A picture by
+`AddImageQuad`; a sprite batch with its texture pushed once and its quads written by `PrimQuadUV`,
+8192 instances a reserve. ImGui's draw list merges consecutive commands of one texture by itself,
+so batching by picture needed no code: 100 pictures of one texture are one draw call, a batch of
+2000 sprites is one, and pictures alternating between two textures take one each (the test counts
+them through `ImGuiBackend::last_canvas_draw`). `sampling: nearest` asks the renderer for its
+nearest sampler through Dear ImGui 1.92.9's standard draw callbacks
+(`ImGuiPlatformIO::DrawCallback_SetSamplerNearest` and `..._SetSamplerLinear`, which
+`imgui_impl_opengl3` answers with sampler objects on GL 3.3 and WebGL2), only when it changes, and
+asks for the linear one again before anything else and at the canvas's end. A text is drawn upright
+from its anchor, piece by piece in the faces `rich_text` draws them in (`text_faces`: the font's own
+bold and italic where it has them, a `font:` family's included, else bold twice and italic slanted;
+code in the monospace font, on a tinted box; a link underlined), then its vertices are turned about
+the anchor; ImGui culls glyphs by the draw list's
+clip rect, so while a turned text is laid out that rect is opened wide (the commands keep the box's
+clip, and a command ImGui starts meanwhile gets it back). A paragraph is laid out with the same
+measure it is drawn with: `Backend::measure_styled_text` (new, by default `measure_text`) is
+`CanvasBuildOptions::measure_styled`, and ImGui's measures each style in its face.
+
+**16-bit indices** (section 6's question): neither of its two ways, but a third in libcvc alone.
+cvcpkg's Dear ImGui is built with the stock `imconfig.h`, so `ImDrawIdx` is 16 bits, natively and in
+wasm; 32-bit indices would mean rebuilding cvcpkg's `imgui` and `imgui-w32` for every platform (an
+ABI change for every package built on them) and twice the index memory, and the picture fallback
+rasterizes on the CPU on every change, too slow for a game. Instead `ImGuiOverlay` sets
+`ImGuiBackendFlags_RendererHasVtxOffset` itself on a renderer that does not (WebGL2, GL ES 3), so
+ImGui starts a new vertex offset past 65,535 vertices as it does on desktop GL, and before each
+frame is drawn `ImGuiVtxSplit` hands the renderer each draw list's run of one vertex offset as a
+list of its own, borrowing the vertices and indices (no copy; only a list that uses an offset is
+split). `cvcgl_imgui_canvas` draws 4096 small circles (148,208 vertices, 279,396 indices) through
+a stand-in renderer with no base vertex: wrong as ImGui hands them, whole once split into 3 lists,
+the same pixels as with a base vertex. The split costs 0.2 to 0.4 ms a frame there, as the
+machine's load varied (Windows 11, MSVC Release): it reads every index of a split list, for the
+vertices its runs reach, but copies nothing.
+
+**Speed** (13.4; recorded, not asserted). `cvcgl_ari_frame_bench`, 1280 x 800 offscreen, the
+workstation (Windows 11, MSVC Release, Intel Arc GL; Mesa llvmpipe in brackets), median of
+3 x 300 frames with two other builds running on the machine: the docset's `canvas_shapes.ari`
+(canvas_bench's 4096 still shapes) 35.9 ms a frame (161.8); `canvas_sprites.ari` (2000 sprites,
+their `at` written each tick) 15.3 ms (25.3); `canvas.ari` 14.7 ms (16.9); the same window and
+canvas with no shapes 14.3 ms (20.7). So 2000 moving sprites cost about 1 ms a frame over an empty
+canvas, and 4096 still shapes about 22 ms, all of it the draw: their list is not read or built
+again (4.1), but they are 1,042,918 vertices, and 1024 of the 4096, the stroked circles (r 3.5,
+width 1), are 723,000 of them. A stroke is outlined into its pieces' union, which the sweep slices
+at every piece's vertex, so such a ring is about 164 triangles (493 vertices, triangles unshared)
+and 213 vertices of edge; a rounded rect is 54, a gradient path 51, a text 19. A ring stroked
+whole, edged along the union only, is the follow-up if a document needs it. In the browser
+(`arigl_web_canvas.mjs` in CI's arigl-web lane, headless Chrome) the lane prints the frame times of
+`canvas_sprites.ari` and `canvas.ari`; the PR records them. `canvas_bench` on this branch, the same
+machine: 4096 still shapes re-placed in a median 26.2 ms (CV1b's 9.7 ms was on a quiet machine; the
+runtime does not re-place an unchanged list), 2000 moved 9.0 ms, a 10,000-instance batch built in
+0.67 ms and put into px in 0.14 ms, a 1000-run paragraph laid out in 0.40 ms.
+
+Tests: `cvcgl_imgui_canvas` (a bare ImGui context, its draw data rasterized in the test, the
+pictures' textures and the renderer's two sampler callbacks stood in for; the callbacks' bodies
+differ, since MSVC's identical-code folding made two empty ones one function, every callback the
+nearest); the golden `canvas.ari` and `canvas.png` (llvmpipe); `arigl_web_canvas.mjs` in the
+arigl-web lane, with the canvas's files in its change filter. CV4 keeps no state of its own on the
+app (the draw counts are the backend's, the split is the overlay's), so it adds no two-app test.
 
 **CV5, the main window.** `show: canvas` and the block's `canvas:` (5.1): `MainWindowShow::Canvas`,
 the leaves, `MainWindowDraw`'s canvas, ImGui's background draw list, FTXUI's backdrop and
@@ -779,6 +977,61 @@ with nothing posted and nothing written; in `ariadne_contributes_test.cpp`, `sha
 entry naming `canvas.bind` or a key above it. The golden `canvas_main_window.ari` and `.png` (the
 desktop over a gradient).
 
+*As built (CV5, 2026-12-25).* `MainWindowShow::Canvas` and the four leaves (`canvas.bind`,
+`canvas.view` as "x,y,w,h", `canvas.fit`, `canvas.y_up`) live on `MainWindow` with the rest, so they
+round-trip through `main_window_leaves`, take a user's saved look, and are compared with it. A leaf
+that does not parse is kept as the default, with a warning that names what it takes. `canvas.bind`
+refuses an expression: the list is the document's own state, read where it is written. The literal
+`canvas:` map's handlers (`pick:`, `pointer:`, `on:`, `tooltip:` and the six `on_*`) are loaded by
+`parse_widget` as a canvas widget's (`MainWindowSpec::canvas`), so the main window's canvas and a
+window's run one code path: `emit_main_canvas` builds a `CanvasContext` like `Kind::Canvas`'s under
+the instance `main_window`, with the box `Backend::main_window_area()` (new: the display in the
+document's px and how many of the pointer's units make one across and down; ImGui's
+`io.DisplaySize` at the UI's scale) and a `draw` hook (new on `CanvasContext`) that hands the spec
+to `draw_main_window` in `MainWindowDraw::canvas`, the rasterizer's warning coming back through
+`MainWindowDraw::canvas_warning`. ImGui draws it on the background draw list after the colour,
+through the same `draw_canvas_on` as a window's canvas.
+
+Input: `note_main_view_input` (the host thread, before the drain) keeps the pointer's state over no
+window. A left press with `ui` unset starts a gesture, a move past 3 px makes it a drag, and the
+release ends it (a click if it never moved). The next frame's `main_canvas_event` hands those to
+`emit_canvas` as the widget's `CanvasEvent`, in the box's px, so hit testing, `pick:` and the
+handlers are the widget's. A press a window took (`ui` set) starts nothing. The main view's
+right-click menu gets `shape`, `cx` and `cy` while the canvas shows. `shown` mirrors `canvas` (or
+the colour's fallback when the block names no `canvas.bind`), and the canvas's pictures' load state
+goes to `ariadne.main_window.status` from `CanvasEmitted::status` (new) and is not cleared each
+frame.
+
+Refused: SH18b's LOOK refuses `show: canvas` and every `canvas` or `canvas.*` key, nothing posted or
+written (`read_look`); `shares:` refuses an entry at or above `<bind>.canvas.bind`, with the reason
+in its warning (`parse_shares`'s guarded keys, beside `override` and `change`).
+
+Terminals: FTXUI rasterizes the canvas as a window's canvas is (CV3's `make_canvas`), across the
+screen's cells: half-blocks, or Kitty, Sixel and iTerm2 pixels, with its texts as cells over them.
+The main window's colour is a floor under the canvas and under its own background (`CanvasSig`'s
+`has_floor`), so every cell is drawn. The picture is kept under its own key among the canvases and
+is drawn as the backdrop (a `CanvasNode` under everything). It is rasterized again only when what it
+shows changed, never in a walk only an event drives. `canvas_sig`, factored out of
+`FtxuiBackend::canvas`, builds both signatures. The area is the screen in a canvas's px (a column
+`cell_px_w`, a row `canvas_row_px`), and the pointer is `cell_px_w` x `cell_px_h` a cell, hence the
+two scales; a mono terminal has none. A press over no window reaches the document unused, as on
+ImGui: one in a window's body is the window's. tvision's desktop is the hosted backend's background
+body, so it draws the same backdrop. A move over a window is not taken by the UI in a terminal, so
+the canvas sees the pointer hover there; a click there is the window's.
+
+Tests: `ariadne_main_window_test` (the leaves' round trip with `canvas.*`; a leaf that does not
+parse; LOOK's refusals; the recording backend gets the canvas with the box's px, and a press over no
+window runs `on_click:` with the shape and `pick:`'s point while a press a window took does not, a
+leaf naming another list showing it; a terminal gets it, a mono terminal shows `none`; FTXUI drawing
+the canvas behind a window, its colour, shapes and text as cells, a click over no window naming the
+shape at the cell's middle and a click in the window not; tvision's desktop showing it with the
+window apart); `ariadne_contributes_test` (`shares:` refusing `canvas.bind` and a key above it,
+sharing its view); the golden `canvas_main_window.ari` and `.png` (icons over a gradient sky, behind
+a window); `examples/ariadne/documents/canvas_desktop.ari`. CV5 keeps its pointer state on the
+runtime's `Impl`, one per runtime, so two apps never share it, and FTXUI keeps its picture on its
+own backend: `MainWindowCanvas.TwoAppsEachClickTheirOwnOnTheirOwnThread` runs two `cvc::app`s on two
+threads, both orders, each clicking its own shapes.
+
 **CV6, an application's canvas in front** (with Q7 (a)). A mounted document's `main_window: show:
 canvas` read, SH6's *showable* extended, its handlers in its scope. Tests: in
 `ariadne_main_window_test.cpp`, an application with a main canvas and `request.main_view` goes in
@@ -786,13 +1039,51 @@ front on a host without `gl.scene` (FTXUI) and draws there; Escape held puts it 
 token it is refused; in `ariadne_sandbox_canvas_test.cpp`, the same application out of process,
 its canvas drawn from the shell's copy and its click run in the sandbox.
 
+*As built (CV6, 2026-12-25).* The loader reads a mounted document's `main_window:` when it says
+`show: canvas` (`mounted_main_canvas`), with `parse_main_window` in the mount's own context, into
+the new `MountScene::main_window`. A `MountScene` now exists for that alone, and the scene's
+consumers already skip one without a scene. Any other kind still warns that it is ignored, as
+`front:` does. SH6's gate (`settle_front`) adds an open top-level application with a main canvas to
+*showable* on any host with colour, and on a mono terminal says why not. `why_not_shown` asks
+*showable* before `gl.scene`, so on a host without a scene only a canvas application can be in
+front, and the verbs' refusals are unchanged for the rest.
+
+While it is in front (`front_canvas`, its `ScenePlan` entry by `main_canvas_plan`),
+`emit_main_window` reads its look from its own `bind:` under its sub-prefix and its block's
+defaults, mirrors `shows` as `front`, and hands it to `emit_main_canvas` with its plan. The canvas
+is built from its block's widget, emitted under `ScopedTo` its scope and functions
+(`ScenePlan::functions`, new), so its list, its `pick:` and its handlers are its own, and its
+`on_click:` runs in its scope (in its process when it has one, as a window's canvas does). Its
+pictures' load state goes to its own `ariadne.main_window.status` and `.error`, never to the
+document's: the shell writes them under its scope, so a sandboxed one's reach its process as the
+shell's writes do. The right-click menu's `shape` fields stay the document's own canvas's.
+`front_shown` (its canvas, else `front_scene`) replaces `front_scene` where the runtime asks what
+the main view shows of an application: Escape held, the Windows menu's *Show in a window*, the
+press that gives the front application the focus, the pointer routed to it, SH18b's in-front check
+and `main_window_shows_scene`. The public `Runtime::front_scene` stays the scene's, for the host's
+`sync_front`. An application with a scene and a main canvas has its scene realized in the main view
+under the canvas, which covers it.
+
+Tests: in `ariadne_main_window_test`, `MainWindowFrontCanvas`: an application with a main canvas and
+`request.main_view` is granted on FTXUI, draws its colour and its square there, and a click over no
+window runs its `on_click:` in its scope with its `pick:`; Escape held a second puts it back in its
+window and the shell's colour returns. Without the token it is refused. A picture that fails reads
+`failed` in its own `ariadne.main_window.status`, with why, and not in the shell's. Two shells on
+two threads, both orders, each put their own desk in front and click its own square. In
+`ariadne_sandbox_canvas_test`, `ItsMainCanvasInFrontIsDrawnHereAndItsClickRunsThere`: the desk in a
+process of its own goes in front by the shell's `front:`, its canvas is drawn from the shell's copy
+of its list, and a click is hit tested here and runs there, `pick:` the shell's write.
+`ItsMainCanvasPicturesLoadStateReachesItsProcess`: its failed picture's state is written in its
+scope and read by a program in its process.
+
 **CV7 and later, each when asked for.** `chart:`'s terminal picture through the canvas (Q8);
 `terminal: braille` (Q4 (b)); `drag: move` (Q5 (b)); `pan_zoom:` (Q11 (b)); radial gradients
 (Q10 (b)); clipping a group to a shape (not designed here).
 
 ## 12. Not in scope
 
-- Rich text in a shape (runs, links, wrapping); a text is one line of one style.
+- Rich text in a shape (runs, links, wrapping); a text is one line of one style. *Changed
+  2026-12-20: section 13.3 adds it.*
 - Clipping paths, masks, filters, blend modes and patterns.
 - Keyboard focus on shapes; a canvas takes no keys.
 - SVG files: reading one into a list would be a decoder that writes state (`data-load` with an
@@ -800,6 +1091,467 @@ its canvas drawn from the shell's copy and its click run in the sandbox.
   would reuse it.
 - A GLSL canvas (`shader_canvas`, `gl.ui.shaders`): a different widget, still unbuilt.
 - Changing `shell.ari`: a desktop of icons is an example (CV5), not the shell's default.
+
+## 13. Amendment, 2026-12-20: the chart widgets on the canvas, rich text, and speed for games
+
+Joe, 2026-12-20: "once the canvas is done, we should adapt all of the existing charting widgets we
+used in demos to plot graphs and other graphics (like the transfer function widget) to be based on
+the new canvas component. make sure rich text support is robust and working. also make sure the
+canvas is fast and that it can support fast paced 2D gaming type graphics and sprites"
+
+This reopens Q8 (the fixed widgets were not to be rebuilt) and section 12's first item (no rich
+text in a shape), and adds two goals the design did not have: a frame budget, and sprites. CV1
+(transfix/libcvc#1995) stands: its shape model is extended here, not replaced. Q13 to Q20 (13.7)
+each had a recommendation, (a); Joe settled all eight as (a) on 2026-12-20 ("Take all
+recommended"), and the design below is written to them.
+
+### 13.1 What exists (checked at 87b9e8087)
+
+- **Four widgets draw graphics**, each through its own backend call (section 2): `plot:`
+  (`Backend::plot_lines`; in `coph.ari`, `data_feed.ari`, `form.ari`, `nav.ari`,
+  `conference.ari`, `world_physics.ari`, `cars.ari` and `cars_panels.ari`), `chart:`
+  (`data_feed.ari` and the four `nav_lab_*.ari` components), `tf_editor:` (`fe_controls.ari`,
+  `mesh_tools.ari`, `volume/transfer_function.ari`) and `heatmap:` (specified and tested; no
+  document in the repository uses it). Their ImGui drawing is 2078 lines in three files, plus
+  `ImGuiBackend::plot_lines`. `progress:` and `spinner:` are controls, not graphics. matplotlib's
+  figures reach a document as pictures (`ariadne_mpl.py`).
+- **Rich text** is a `text:` with `runs:` (spec §10.3; guide §5.20): bold, italic and code runs,
+  links, `emoji:` pictures, `wrap:`, `max_lines:`.
+  [`rich_text.h`](../../inc/cvc/ariadne/rich_text.h) lays a paragraph out the same way for every
+  backend. ImGui and FTXUI set `Capabilities::rich_text`; tvision does not, so there, and in
+  `ari_tvision.html`, a paragraph of runs shows as one line and its links do nothing. ImGui draws
+  bold and italic from its one UI font, bold twice a pixel apart and italic slanted
+  (`ImGuiBackend.cpp`, near line 2909).
+- **A frame-paced program** is a document's `on_tick:`, which gets `"tick"` once a frame, with no
+  time; `on_key:` gets each key's events with `repeat`, and nothing records which keys are held.
+  Each resident step has a budget of 0.05 s.
+- **Write budgets.** SH17's gate drains at most 2000 writes a frame from a sandboxed program, each
+  value at most 1 MiB (SH17 4.5). The read lane makes every result stale past 4096 writes in a
+  frame (`kMaxPendingWrites`, 4.1). A game that moves 2000 shapes a leaf at a time meets both.
+
+### 13.2 The chart widgets on the canvas (Q13, Q14)
+
+Each widget keeps its specification, its state, its C++ geometry and its tests; what changes is
+who draws it. Its core half (`chart_emit.cpp`, `heatmap_emit.cpp`, `tf_editor_emit.cpp`, and
+`plot:`'s in `ariadne.cpp`) builds a canvas's primitives (`CanvasPrim`, CV1) in C++ from the spec it
+already parses, with no display list in state, and hands them to `Backend::canvas` as a canvas
+widget's are. Its hit testing and gestures stay in its core: `tf::editor`'s `hit_test` and
+`gesture`, the chart's time axis and bands, the heatmap's cells. `chart_imgui.cpp`,
+`heatmap_imgui.cpp`, `tf_editor_imgui.cpp` and the four backend calls are retired as each widget
+moves. Every backend then draws the four as it draws a canvas: natively in ImGui and the browser,
+as the core's picture in a terminal with its texts as cells (section 6), and as the widget's
+present text form where neither can. Axis labels, ticks and legends are text primitives with
+coloured runs (13.3), so a legend's swatch and its series' name are one line.
+
+Q8 (a) weighed three goldens' churn against no visible gain in ImGui. With Joe's goal the gains
+are one drawing path to keep fast and correct, real charts in terminals and the browser where
+today there are sparklines and composed sliders, and charts that look like a document's own
+canvases, which can draw over them or beside them with the same primitives. The cost is each
+widget's ImGui goldens, regenerated in its PR with before and after shown, and the 2078 lines
+rewritten as primitive builders in the core, where they are tested without GL.
+
+`plot:` and `chart:` go first, sharing axes, ticks and the time axis; then `heatmap:`; then the
+transfer-function editor, the largest, whose `render_preview` raster becomes the canvas
+rasterizer's picture, so a terminal has one path for all four.
+
+### 13.3 Rich text (Q15, Q16, Q20)
+
+**The `text:` widget, robust on every backend** (CV9; it needs no canvas phase and can start now):
+
+1. tvision draws runs: wrapped by `rich_text.h` in cells, bold, italic and code as tvision's
+   attributes, links reached by Tab and activated by Enter, as FTXUI does.
+2. A conformance document, `src/ari/tests/rich_text_conformance.ari` (beside `rich_text.ari`),
+   drawn by every backend with a golden each (`ari snapshot` for FTXUI and tvision, a
+   `cvcgl_ari_golden` picture for ImGui): wrapping at several widths, `max_lines:` and its
+   ellipsis, a word longer than the line, indents after `\n`, styles changing inside a word, links
+   by click and by key, `emoji:` pictures, and the caps (4096 runs, 256 KiB).
+3. Unicode: widths and cuts by grapheme cluster, not by byte or code point, so combining marks,
+   emoji sequences joined by ZWJ and East Asian wide characters (two cells in a terminal) are
+   measured and cut whole; invalid UTF-8 is drawn as U+FFFD, never a crash. A fuzz harness,
+   `fuzz_rich_text`, lays out runs from the fuzzer's bytes at random widths.
+4. ImGui: real bold, italic and bold-italic faces of the UI font where the font bundle has them,
+   the present synthesis where it does not; a glyph missing from the atlas drawn as a box, with one
+   warning a document.
+
+Scripts that need shaping or reordering (Arabic, Hebrew in a line of Latin, the Indic scripts) are
+drawn unshaped, in logical order (Q20).
+
+**Text in a shape** (CV1b). A text shape gains what a `text:` paragraph has:
+
+- `runs`: a key holding a list of runs, as `text:`'s `runs:` from a key: data, so a run's
+  `on_click` never runs, and a link is reported in the canvas's event (`event.href`,
+  `event.link`). A shape's runs also take `color` (any colour of 3.2) and `size` (px), which a
+  chart's legend and axis titles need. `text` stays: a plain text is one run.
+- `wrap` (px, 0 for one line), `max_lines`, `align` (`start`, `middle`, `end`: each line within
+  the paragraph's box) and `line_height` (a multiple of the size, 1.2 by default).
+- Layout by `rich_text.h` with `Backend::measure_text` for each style, so a shape wraps where a
+  `text:` would; its box, hit test and anchor are the paragraph's.
+- Rotation (Q16): a text turned by its `rotate` and its groups' where the backend draws vectors
+  (ImGui, the browser), upright at its anchor in a terminal. Its size stays px.
+
+### 13.4 Speed (Q18)
+
+What each case costs a frame, and what changes:
+
+- **Nothing changed:** one write-generation lookup (4.1); no geometry work; ImGui redraws the kept
+  primitives; a terminal's picture is not rasterized again.
+- **A shape moved by `translate`, `rotate` or `scale` alone:** CV1's `build_canvas` rebuilds the
+  whole list. CV1b adds an incremental builder that keeps each shape's flattened, triangulated
+  geometry in its own units and re-places it (one affine a vertex), and flattens it again only when
+  its scale changes by more than 2 (4.3's rule, per shape). A changed shape costs its own vertices.
+- **Draw calls:** consecutive primitives with the same picture, or none, are one draw call in
+  ImGui and the browser, so a canvas of one sprite sheet draws in one call per run of z order.
+- **Writes:** a game moving 2000 shapes a leaf at a time meets both budgets of 13.1. The `sprites`
+  kind (13.5) moves a whole batch with one write.
+- **The program:** `on_tick:` moving N sprites in the document's language is measured in CV10, in
+  process and out (the step budget is 0.05 s); a faster path waits on those numbers.
+
+The targets (Q18 (a)): an unchanged canvas does no geometry work a frame; a 10,000-instance batch
+moved by one write costs under 1 ms of core time a frame on the CI's Linux machine; 2000 moving
+sprites keep 60 frames a second in ImGui and in the browser on the reference machines CV10 names.
+Tests assert work counts (vertices built, shapes re-read, draw calls), which do not vary with the
+machine; times are recorded by `canvas_bench` and in the PRs, not asserted.
+
+### 13.5 Sprites (Q17)
+
+- `clip: x, y, w, h` on an image: the part of its picture drawn, in the picture's px, so many
+  shapes share one sheet.
+- `sheet: cols, rows` and `frame: n`: a sheet of equal cells, frame n counted along its rows. An
+  animation is a program writing `frame`.
+- `sampling: linear` (the default) or `nearest`, for pixel art. The rasterizer samples nearest
+  already; ImGui and the browser choose a sampler per draw.
+- **`kind: sprites`:** one picture (`src`, with `sheet` and `clip` as above) drawn many times, each
+  instance `w` by `h` canvas units about its centre. The instances are number lists, one entry an
+  instance: `at` (x, y pairs; required), and optionally `frames`, `angles` (degrees), `scales` and
+  `alphas`, a shorter list repeating its last entry. One write to `at` moves every instance. A hit
+  names the shape and sets `event.index` to the instance, the last drawn first.
+- **Caps.** At most 16384 instances a batch. Each instance is 4 vertices against the canvas's
+  262144 (4.4). The picture cap (64) counts distinct pictures, not image shapes as CV1 does, so any
+  number of shapes may use 64 sheets.
+- Collisions, physics, sound and key mapping stay the document's, or a kernel the document names
+  (`arena:`, [ARIADNE_CANVAS_CV10.md](ARIADNE_CANVAS_CV10.md)), with key mapping through the
+  controller API. The canvas draws and hit tests.
+
+### 13.6 A game's clock and keys (Q19)
+
+The reader writes, before each frame's `on_tick:`, `ariadne.frame.index`, `ariadne.frame.time`
+(seconds since the document started) and `ariadne.frame.dt` (since the last frame), and keeps
+`ariadne.input.keys` as the list of keys held now, by `on_key:`'s names, emptied when the window
+loses focus. `on_tick:`'s event stays `"tick"`, so documents that compare it keep working. A
+sandboxed mount reads the same keys through its scope.
+
+### 13.7 Questions, settled
+
+- **Q13. How the chart widgets move onto the canvas** (replaces Q8). (a) Their cores build
+  canvas primitives in C++ and draw through `Backend::canvas`; specification, state and tests
+  unchanged; each widget's ImGui file and backend call retired; ImGui goldens regenerated (13.2).
+  (b) Rewrite them as documents: `.ari` components drawing display lists in state, losing the
+  read lane's speed and the C++ tests. (c) Only their terminal forms through the canvas's picture
+  (Q8 (a), CV7).
+  **Settled: (a), Joe 2026-12-20: 'Take all recommended'.**
+- **Q14. Which widgets.** (a) `plot:`, `chart:`, `heatmap:` and `tf_editor:`, the four that draw
+  graphics; `progress:` and `spinner:` stay the backends' own controls; matplotlib's figures stay
+  pictures, with a matplotlib backend that draws canvas shapes (vectors, hit testing) later on
+  request. (b) Also `progress:` and `spinner:`. (c) Also the matplotlib backend now.
+  **Settled: (a), Joe 2026-12-20: 'Take all recommended'.**
+- **Q15. Rich text in a shape.** (a) `text:`'s runs from a key, plus `color` and `size` a run,
+  `wrap`, `max_lines`, `align` and `line_height`, laid out by `rich_text.h` (13.3). (b) A markup
+  string (a Markdown subset) in `text`, parsed by the core: shorter to write, but a second rich
+  text language beside `runs:`. (c) Plain one-line text (section 12 as it was).
+  **Settled: (a), Joe 2026-12-20: 'Take all recommended'.**
+- **Q16. Rotated text** (reopens Q3 in part). (a) A text turns with its `rotate` and its groups'
+  where the backend draws vectors, upright in a terminal; size stays px. A chart's vertical axis
+  title needs it. (b) Upright everywhere, as Q3 (a) settled.
+  **Settled: (a), Joe 2026-12-20: 'Take all recommended'.**
+- **Q17. Sprites.** (a) `clip`, `sheet`, `frame` and `sampling` on images, the `sprites` kind
+  with its instance lists, and the picture cap counting distinct pictures (13.5). (b) Image shapes
+  only: a shape and its leaves a sprite, so 2000 moving sprites meet the write budgets. (c) (a)
+  with the instances in a published float buffer (SH17's buffers) in place of number lists: less
+  parsing, but a program writes buffers, not keys.
+  **Settled: (a), Joe 2026-12-20: 'Take all recommended'.**
+- **Q18. Speed targets.** (a) 13.4's: work counts asserted in tests, times recorded and not
+  asserted, the 10,000-instance and 2000-sprite numbers held by `canvas_bench` and CV10. (b) Frame
+  times asserted in CI, which vary with the runner and fail at random. (c) No targets until a game
+  needs them.
+  **Settled: (a), Joe 2026-12-20: 'Take all recommended'.**
+- **Q19. A game's clock and keys.** (a) The keys of 13.6, `on_tick:`'s event unchanged. (b)
+  `on_tick:`'s event becomes `{kind: tick, index, time, dt}`, which breaks a document comparing it
+  to `"tick"`. (c) Left to documents: count ticks, and follow `on_key:` to know what is held.
+  **Settled: (a), Joe 2026-12-20: 'Take all recommended'.**
+- **Q20. Scripts that need shaping.** (a) Drawn unshaped, in logical order, and said so in the
+  specification. (b) HarfBuzz shaping and the Unicode bidirectional algorithm in every backend,
+  two new cvcpkg dependencies and a font per script.
+  **Settled: (a), Joe 2026-12-20: 'Take all recommended'.**
+
+### 13.8 Phases
+
+These join section 11's, one PR each from master, with the same two-app rule.
+
+**CV1b, the shape model for rich text and sprites** (GL-free; needs CV1). The leaves of 13.3 and
+13.5, the `sprites` kind, the picture cap counted by picture, rich text's primitive (a paragraph's
+runs, lines and rotation, laid out by `rich_text.h`), and the incremental builder of 13.4. Tests,
+in `ariadne_canvas_geometry_test.cpp`: each new leaf's parse and its warnings; a paragraph's lines
+at three widths, matching a `text:`'s; a link hit by its run; a sprite hit by its index; a shape
+whose transform alone changed re-placed with no vertex built again (a counter); goldens for a sheet
+with `clip`, frames and `nearest`. `canvas_bench`, an executable that prints each case's work and
+time: 4096 still shapes, 2000 moved shapes, a 10,000-instance batch, a 1000-run paragraph.
+`fuzz_canvas_list` seeds the new leaves.
+
+*As built (CV1b, 2026-12-20).* A text's `runs` and the number lists (`points`, `at`, `frames`,
+`angles`, `scales`, `alphas`) are read as a value or as a list's elements, state-set-tree's form
+(the node's own value, its count, is then ignored); a list ends at its first missing element.
+`read_canvas_shape` hands a list over as the dotted leaves `parse_canvas_shape` reads
+(`runs.0.text`, `at.3`), so the two read the same, which `fuzz_canvas_list` checks. A paragraph is
+measured by `CanvasBuildOptions::measure_styled` (text, size, style) where given, else by
+`measure`; a line is `line_height` times its largest size tall, and its pieces sit on one
+baseline 0.8 of that size below its half-leading. `CanvasText` carries its pieces, its box from
+its anchor, its links with their tooltips (the href where a run has none) and its angle, which
+`canvas_prims_in_box` turns into the box's px (a quarter turn in a `y_up` view reads upward).
+`canvas_hit` hits a text by the paragraph its build laid out, so its options are now only the
+build's; CV1's test that hit a text with another measure builds with that measure. A missing or
+empty `at` is a batch of none, drawn as nothing and without a warning, where 13.5 said required:
+a program empties a batch so. A clip is held to its picture; a frame past the cells, or below 0,
+wraps. The rasterizer samples the nearest texel whatever `sampling` says, and never one outside
+the part drawn, so a sheet's cells do not bleed. The picture cap counts distinct `src` names,
+images' and batches' together.
+
+The incremental builder is `CanvasBuilder`, an object its caller owns (CV2 keeps one a drawn
+canvas on the Runtime), with `CanvasBuildStats` its counts. Every build, `build_canvas`'s too,
+makes each shape in its own units and places it, fills and outlined strokes triangulated in the
+shape's units (an affine map keeps triangles triangles), and every CV1 golden is unchanged. A
+kept shape, by name, is placed when its drawing (every leaf but `transform`, `parent`, `z`, `hit`
+and `tip`), its resolved opacity and visibility are as last time and, for a flattened kind, its
+scale is within 2 of the one it was flattened at; a change of the text size, the text colour or
+`y_up` clears what it keeps. `canvas_bench` on the workstation (Windows 11, MSVC Release, median
+of 100 frames): 4096 still shapes 45 ms built, 9.7 ms placed; 2000 moved shapes 4.6 ms; the
+10,000-instance batch 0.78 ms a frame (the write 0.01, the read 0.35, the build 0.35, into px
+0.08), under 13.4's 1 ms; the 1000-run paragraph 0.28 ms. Placing an unchanged list is mostly
+copying into a fresh `CanvasGeometry`; CV2 does not build an unchanged canvas at all (4.1).
+
+**CV2 to CV6** as section 11, with these additions. CV2 reads the new leaves and keeps the clock
+and keys of 13.6. CV3 draws a shape's runs as cells. CV4 batches draws by picture, samples per
+draw, turns rotated texts, and records `canvas_bench` and a 2000-sprite frame time in ImGui and in
+the browser.
+
+**CV8, the chart widgets on the canvas** (needs CV2, CV3 and CV4; Q13, Q14). One PR a step: CV8a
+`plot:` and `chart:`, CV8b `heatmap:`, CV8c `tf_editor:`. Each moves the widget's drawing into
+its core's primitive builder and retires its ImGui file and backend call. Its present tests pass
+unchanged; its ImGui goldens are regenerated, before and after shown in the PR; its terminal form
+becomes the picture, its text form stays. CV8a supersedes CV7's first item.
+
+*As built, CV8a (2026-12-25).* `chart_draw.cpp` holds `Backend::chart` and `Backend::plot_lines`.
+Each lays its widget out in px for the box the backend gives it and builds it with `build_canvas`,
+then calls `Backend::canvas`. The backend asks for the prims through `CanvasSpec::prims_for` once it
+knows the box and the pointer, so hovering draws in the same frame. Two fields make a fixed widget's
+box: `line_width` (the line's width, as a slider's) and `label_beside` (ImGui puts the label after
+it, as a plot always had it). `text_form` is the widget's text form, which `Backend::canvas`'s
+default prints (a terminal without colour, a backend with no canvas): the text chart and sparkline
+exactly as before. The colours come from `Backend::ui_rgba` (ImGui: its style's, and the look's `c0`
+to `c7` for the series; a terminal: its own text and greys), so a theme colours a chart and a
+series' own colour still wins; a plot's line from `plot_rgba` (ImGui: its style's `PlotLines`, which
+a look sets from `c0` and `default` leaves as it was; a terminal: `c0`); the rounding from
+`control_rounding`. ImGui frames a plot as its other controls (a look's `control_border`) and puts
+its label on their line. A chart's drawing is kept until its data, box, look, font
+(`canvas_text_probe`) or shown series change; the pointer's crosshair and readout are added on top,
+each series in the readout beside its swatch and in the text's colour, since a slot's is chosen for
+a line and reads too faintly as text; a readout the box has no room for is the backend's tooltip
+instead. ImGui's fade of a disabled widget is not applied to these pictures. A top legend is a
+canvas of its own above the chart's, and a click on it hides the series in the same frame.
+`chart_imgui.cpp`, `ImGuiBackend::chart`, `ImGuiBackend::plot_lines` and `m_chartHidden` are gone.
+The two backend calls stay virtual, as seams for tests, and no backend overrides them. The hidden
+series live on the Runtime (never swept, so a closed window's chart keeps them). A curve keeps at
+most four points a px column, a band's edges the same, and a points series the dots that do not
+overlap, so a dense series stays within the builder's caps. A terminal keeps a stroke wider than a
+hairline at its share of the raster. The three FTXUI text-chart tests now ask for Mono; their
+expected lines are unchanged. The golden `charts.ari` shows both widgets before and after.
+
+*As built, CV8b (2026-12-25).* `heatmap_draw.cpp` holds `Backend::heatmap`. It lays the heatmap out
+in px where the backend has pixels (the numbers `heatmap_imgui.cpp` used), or on whole terminal
+cells where `capabilities().terminal` is set (the numbers the FTXUI grid used: a cell as wide as
+the widest text, 2 to 8 columns, a column apart with a gap; a row label cut at 32 columns), and
+calls `Backend::canvas`. Its texts in a terminal are `CanvasText`s built straight on the cells, so
+a picked cell's underline spans its spaces. `CanvasFill::edge` (`CanvasEdge`) is new. `Hard`:
+ImGui draws the triangles alone, unantialiased, each px the fill's or not by its centre, as
+`AddRectFilled` drew the heatmap's cells and bar, so they are sharp at any UI scale and cells that
+touch leave no seam; the hovered outline is `Hard` too, so its four pieces show no notch where they
+meet. `Smooth`: ImGui fills each contour as it fills a convex polygon (`AddConvexPolyFilled`,
+antialiased half a px either side of the edge), as `AddTriangleFilled` and `AddRect` drew the marks
+and the picked outline. A shape's fills keep `Line`, their edge a one-px line
+along each contour. Three
+`CanvasSpec` fields are new: `focusable` (the canvas takes focus and the arrows, Enter and Space,
+reported on `CanvasEvent::key`; FTXUI and tvision read them, ImGui ignores it), `bleed` (px the
+ImGui clip grows by, so the picked cell's ring can reach past the grid's edge) and `solid_cells`
+(the canvas is laid out on whole cells: a terminal draws it as cells whatever its graphics, a cell
+of one colour a space on it, not `▀`, and lets it be 4096 cells wide and tall, not 1024, so a
+256-column heatmap of wide texts fits; per canvas, since other canvases' tests pin `▀`). Each of
+its fills in a terminal is a run of one colour along a row, so the rasterizer's work, a fill's box,
+stays small on a big grid. `text_style::underline` is new, for the picked cell. A text on a cell
+smaller than a line is drawn as tall as the cell (the ImGui drawing clipped it to the cell). The
+core keeps the drawing in `HeatmapCache` (`HeatmapDraw`, one for each bind and label) until the
+cells are read again or the look, sizes, legend, focus or the keyboard's or the picked cell
+change; where the backend has pixels the hovered cell's outline is added on top. The canvas's
+warning is warned once. `heatmap_imgui.cpp`, `ImGuiBackend::heatmap` and `FtxuiBackend::heatmap`
+are gone; `Backend::heatmap` stays virtual, as a seam for tests. Without colour a terminal prints
+the text grid, which takes no pointer or keys (the FTXUI grid took them in monochrome too). The
+pixel layout rounds the row labels' and stops' widths up to whole document px, as `CalcTextSize`
+did in screen px, and draws the stops' ticks half a px in, as `AddLine` did: at a UI scale of 1 the
+cells, marks, bar, ticks and outlines are the pixels ImGui drew. At another scale the grid may
+start a little off where ImGui put it: later by less than a document px (the widths are rounded in
+document px, before the scale) plus less than a screen px (ImGui truncated its inner spacing to
+whole px), or earlier by less than a screen px; its cells are still whole px. The hovered outline
+is a document px wide, so it grows with the UI scale, where ImGui drew it a screen px wide. Small
+differences from before: ImGui's disabled fade is not applied to the picture; a column label longer
+than its cell is cut at a whole character, where ImGui clipped it mid-glyph; a text sits within a px
+of where ImGui put it, some a px higher (the canvas's baseline is 0.8 em down, the font's ascent a
+little more); and the picked outline's outer corners are a shade brighter (its sides overlap
+there). The golden `heatmap.ari` shows it before and after. In a terminal a cell with no value is
+in the terminal's own colours, dimmed, and inverted for the keyboard's cell (`text_style::dim` and
+`inverse`), so both show on a light terminal and on one of 16 colours.
+
+CV8b also corrects CV8a in a terminal: the cursor, the markers and the pointer's crosshair of a
+`chart:`, and a `plot:`'s crosshair, were a fixed white, which a light terminal does not show. They
+are texts in the terminal's own colour now, as the text chart's lines are: a column of `│` (`╎` an
+elbow's, `┊` a plateau's or a note's; `|`, `:` and `.` in ASCII), the cursor's with `▼` (`v`) on the
+first row no marker's label takes, all but the cursor and the best marker dimmed (tvision has no
+dim). `text_style::own` gives such a text its cells, whatever the picture drew there and whatever
+the terminal's graphics, so a curve has a gap a cell wide where a rule crosses it; the points the
+pointer marks and its readout show through. In one column the cursor goes before the best marker,
+that before the others, and the crosshair last. ImGui and the browser draw what they did.
+
+*As built, CV8c (2026-12-26).* `tf_editor_draw.cpp` holds `Backend::tf_editor`. It draws the editor
+on three canvases: the zoom strip with the label above it, the editor's canvas (`height:`, 160 px by
+default) inside the right-click menu's area, and an axis line under it. The spectrum's legend, the
+overlay status and the information table (its rows no longer striped) follow. The canvas stays the
+backend's last item (`begin_trailer` and `end_trailer`, new), so a document's tooltip, `on_click`
+and `on_hover` after the editor attach to it. The drawing is the old ImGui editor's, ported call by
+call: rectangles are `Hard`, outlines are rings of four rectangles, lines are strokes cut to the
+canvas, and the ramp's segments are gradient rectangles. The handles overhang the canvas by `bleed`.
+The ramp, histogram and overlays are cut at the box (`CanvasPrim::clip_to_box`, new), as ImGui's
+clip rect cut them, since a line's width and antialiasing reach past the edge its centre is cut at.
+
+The pointer goes through `tf::hit_test` and `tf::gesture` as before, on one layout for both
+canvases. ImGui hands `prims_for` the frame's press, drag, release and key (`CanvasEvent::input`),
+so a drag draws in the frame it moves; a terminal's event is applied once the call returns. New on
+the canvas:
+- `CanvasEvent::clicks`: 2 is a double-click (ImGui's own count; a terminal's second press on the
+  same cell within half a second);
+- `CanvasEvent::held`: the press that began on the canvas goes on, so a drag lost while the editor
+  was hidden is released;
+- `CanvasSpec::hover_keys`: Delete and Backspace with the pointer over the canvas, while its window
+  has the focus (or the main view, for a canvas in no window). A key typed for another window, or
+  for the application in front (SH20), is not the editor's though the pointer rests on it; before
+  CV8c it deleted the selected node. The editor asks for them only while a node is selected, since a
+  terminal takes the key it is given.
+
+New backend calls, each with a default that draws nothing or falls back:
+- `begin_popup`, `end_popup` and `close_popup` (`Capabilities::popups`);
+- `color_picker`: ImGui's `ColorPicker4`, the original colour beside the new one;
+- `begin_tooltip`, `end_tooltip` and `swatch`;
+- `same_line`;
+- `ui_seconds` and `hover_delay`: ImGui's clock and delays (a terminal's: the steady clock).
+
+The editor's state between frames (`TfEditorDraw`: its gesture, selection, menu, dialogs and kept
+drawings) lives in its `TfEditorCache`, one for each place in the tree its key is drawn at. Each
+place gets a slot when it is first drawn and keeps it; the second and later places push it as an
+id, so hiding one editor changes no other's ids. A place no frame drew for 300 frames is
+forgotten, like a chart's or a heatmap's cache. The strip's bar tip is given right after the strip,
+while the strip is the backend's last item, so a terminal shows it over the strip.
+
+In a terminal with colour the picture is laid on cells, and a handle is grabbed half a cell farther
+(`tf::layout::grab_x` and `grab_y`). The menu offers what needs no dialog. The core composes the
+old rows of sliders, pickers and buttons under the picture (`TfEdit::rows`), so the keyboard
+reaches every node. Without colour, and on a backend that draws no canvas, the whole editor is
+composed as before.
+
+`tf_editor_imgui.cpp`, `ImGuiBackend::tf_editor` and its sessions are gone; `Backend::tf_editor`
+stays virtual, as a seam for tests. ImGui fills a `Hard` rectangle with four vertices, as
+`AddRectFilled` does; the canvas, chart and heatmap goldens are unchanged by it. The golden
+`tf_editor.ari` shows two editors, one with every overlay, before and after. The canvases match
+but for a few antialiased px where a handle's outline or a curve crosses another. Two things
+differ: the axis numbers and the legend's names sit a px higher (CV8b's baseline), and the
+information table's columns fit their contents, where ImGui stretched them to the window.
+
+Small differences from before:
+- a menu or dialog edit shows a frame later;
+- the strip's ramp lags a frame while a colour bar is dragged;
+- ImGui's disabled fade is not applied;
+- the file dialog's field is the default width.
+
+**CV9, rich text on every backend** (needs nothing; Q20). The four items of 13.3's first list.
+
+*As built, CV9a (2026-12-20): items 1 to 3; CV9b has item 4 and the ImGui golden.*
+
+- Item 1: tvision already drew runs. Its window bodies are the FTXUI backend's hosted cells, which
+  carry bold, italic, underline and the code background, and its links took Tab and Enter
+  (`AriadneFtxuiHosted.RichTextStylesItsCellsAndItsLinksTakeTheKeys`). What it lacked was
+  clusters: a cell now holds one, and tvision draws it within the cells the layout gave it
+  (`TDrawBuffer::moveStr`'s width). Otherwise a cluster that tvision measures wider (emoji joined
+  by ZWJ: six cells by code point) or one longer than its 15-byte cell would shift the rest of the
+  row.
+- FTXUI printed some clusters wrong. `Screen::ToString`, what a terminal is sent, skips the
+  cell after a glyph only when FTXUI's own, older tables make it exactly 2 wide. So it printed a
+  space after a ZWJ family (8 wide to FTXUI) or a heart with its emoji selector (1), and a letter
+  with a stray ZWJ after it (2) hid the next character. The draw now spreads such a cluster's
+  code points over its cells, so that only its bytes are printed (`ftxui_cells`), and
+  `render_window` joins them again for tvision.
+- Item 2: `src/ari/tests/rich_text_conformance.ari`, with two goldens:
+  - FTXUI's `ari snapshot` of it after a click on a link, compared whole
+    (`ari_rich_text_conformance`, a new GOLDEN mode of `run_snapshot.cmake`);
+  - tvision's window cells with their styles, then its links by Tab and Enter
+    (`AriadneTvision.RichTextConformance`).
+
+  `ari snapshot` lays out with FTXUI whatever `--backend` says, and the tvision desktop needs a
+  terminal, so tvision's golden is its hosted cells, what its `ContentView` blits. A tmux run of
+  the document on Linux (`run_in_tmux_test.sh`) would check the last step, tvision's own drawing;
+  it is not in CV9a.
+- Item 3: `cvc::text` gains `next_grapheme`, `prev_grapheme`, `grapheme_width`, `joins_previous`
+  and `to_valid_utf8`.
+  - Its tables are generated from Unicode 17 (`tools/unicode/gen_text_tables.pl`, from Perl's own
+    UCD, into `src/cvc/core/text_tables.inc`) in place of the curated ones.
+  - The cluster splitter agreed with Perl's `\X` on 200,000 random strings drawn from every break
+    class.
+  - A cluster's terminal width is the sum of its characters', which is what a terminal that knows
+    no clusters moves past, except an emoji sequence, which is 2.
+  - In the layout, a cluster split between two runs belongs to the first, a lone `\r` breaks the
+    line, and the ellipsis' cut-back finds a piece's clusters once (it was quadratic in
+    zero-width ones).
+  - `fuzz_rich_text` checks that the pieces are the runs' text in order, cut only between
+    clusters.
+
+*As built, CV9b (2026-12-20): item 4 and the ImGui golden.*
+
+- The faces are the UI font's own family's files, found beside it by their usual names
+  (`ImGuiOverlay::uiFontFace`): Arial's on Windows, DejaVu's, Liberation's or Noto's on Linux. A
+  face is loaded with the UI font's fallbacks merged under it, so an emoji in a bold run is
+  Twemoji's still. A style with no face of its own takes the nearest (bold italic: the bold face,
+  slanted) and synthesizes the rest as before.
+- The bundle gains no faces. Bundling DejaVu Sans Mono's would add about 840 KB to the browser
+  builds' download, and the golden harness's pinned font stays Liberation Sans Regular alone.
+  Liberation's faces beside it would redraw every golden with bold text. So the conformance
+  document's ImGui golden shows the synthesized styles. `cvcgl_imgui_fonts` checks the face
+  lookup with copies of the bundled font under a family's names.
+- A character the face has no glyph for is a box as wide as ImGui's fallback glyph, which it
+  measured. `RichTextEvent::missing_glyph` names the first, and the core warns of one once a
+  document. A mark the font lacks is left out, where ImGui drew its fallback glyph. With the
+  pinned font alone, the golden's CJK, emoji and Devanagari are boxes.
+- ImGui draws glyph by glyph, with no shaping. The golden showed two results of that, both now
+  fixed. Liberation Sans has a visible glyph for ZWJ, which ImGui drew between a family's emoji.
+  And a decomposed é had its accent two pixels right of the e. `cvc::text` gains two generated
+  tables. `default_ignorable` (Default_Ignorable_Code_Point) lists what is never drawn, whatever
+  the font has. `compose` holds 961 canonical composition pairs, checked against Perl's NFC, so
+  the composition exclusions stay out. A letter and the marks after it that compose are drawn as
+  the composed character where the face has it.
+- `cvcgl_ari_golden` draws documents from elsewhere in the tree (`kSharedDocuments`), so the
+  conformance document has one source for every backend.
+
+**CV10, a game** (needs CV1b, CV4, CV5 and CV6). Replaced 2026-12-25 by
+[ARIADNE_CANVAS_CV10.md](ARIADNE_CANVAS_CV10.md): Tierwall, an original co-operative
+brick-breaker for one to four players, one lane each, with input through the controller API and
+multiplayer on the one-world model; it replaces `canvas_sparks.ari`. CV10's bar stays: measured at
+60 frames a second in ImGui and the browser, in process and as a sandboxed copy within the gate's
+2000 writes a frame, with the frame times and the reference machines in the PR. What the
+measurements show decides whether a faster path for `on_tick:` (Q17 (c)'s buffers, or vector
+verbs) is designed next.
 
 ---
 

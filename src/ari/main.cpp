@@ -46,7 +46,8 @@
 // them when they already went there.
 // snapshot drains N frames (default 1) and prints the last one as text — for CI, logs, and docs.
 // With --click TEXT (repeatable) it then clicks where each TEXT is drawn, as the mouse does, and
-// waits for what the click started, so a test can follow a link or press a button.
+// waits for what the click started, so a test can follow a link or press a button. With --input
+// FILE it then plays a scripted input (keys, text, clicks, waits; input_script.h), a step a frame.
 // check loads the document and prints its warnings; it exits non-zero when the load fails.
 // test runs each document headless, with no terminal, until it calls (quit code), its tests:
 // block has run, --frames N frames, or --timeout (docs/ARIADNE.md "Testing a document"). A
@@ -76,6 +77,7 @@
 #include <cvc/ariadne/conference/relay_session.h> // --relay, a relay: block
 #include <cvc/ariadne/doc_args.h>
 #include <cvc/ariadne/doc_coverage.h> // ari coverage report (ACV-5)
+#include <cvc/ariadne/fmt.h>          // ari fmt (docs/CLEW.md)
 #include <cvc/ariadne/ftxui_backend.h>
 #include <cvc/ariadne/host_cli.h>
 #include <cvc/ariadne/host_info.h>
@@ -90,6 +92,7 @@
 #include <cvc/ariadne/host_test.h> // ari test: DocumentTest
 #include <cvc/ariadne/host_warnings.h>
 #include <cvc/ariadne/loader.h> // ari validate, ari schema
+#include <cvc/ariadne/proc_host.h> // --proc-*: proc-run (ARIADNE_STDIO.md 5.10)
 #include <cvc/ariadne/stream/stream_view.h>
 #include <cvc/ariadne/tvision_backend.h>
 #include <cvc/ariadne/uri.h>          // ari validate: the cvc:// component library
@@ -158,13 +161,28 @@ constexpr const char *kRuntimeName = "ari";
 
 // The relay the document joins (relay_session.h, ARIADNE_SCRIPTING_HOSTS.md §6.5.7): --relay, or
 // its relay: block, at its load, before its init: runs. Null with `error` set when the flags are
-// wrong; a join that fails fails the load. `ari check` reads the block but joins nothing.
+// wrong; a join that fails fails the load. `ari check` reads the block but joins nothing. ari
+// draws no 3D view: for a block that asks for the room's entities (entities: true) it says once,
+// at the first frame once the join is made or begun, that it draws none (the session never
+// watches them). The frame hook is copied before each call (AppRuntime::drain), so a shared flag
+// holds that it said.
 std::shared_ptr<cvc::ariadne::conference::relay_session>
 join_relay(cvc::app &app, cvc::ariadne::AppRuntime &rt, const cvc::ariadne::HostOptions &o,
            bool join, std::string &error) {
-  return cvc::ariadne::conference::attach_host_relay(
+  auto relay = cvc::ariadne::conference::attach_host_relay(
       app, rt, o, kRuntimeName, join, error,
       [](const std::string &n) { std::fprintf(stderr, "%s: %s\n", kRuntimeName, n.c_str()); });
+  if (relay && join)
+    rt.add_frame_hook([weak = std::weak_ptr<cvc::ariadne::conference::relay_session>(relay),
+                       said = std::make_shared<bool>(false)] {
+      if (*said)
+        return;
+      if (const auto s = weak.lock(); s && s->entities_asked()) {
+        *said = true;
+        std::fprintf(stderr, "relay: entities: this host draws no entities\n");
+      }
+    });
+  return relay;
 }
 
 // The scripting engines main() makes before any app or runtime, so they outlive every runtime
@@ -222,13 +240,15 @@ int usage(int code) {
   std::fprintf(code ? stderr : stdout,
                "usage: ari run|snapshot|check [flags] doc.ari [document args...]\n"
                "       ari test [flags] [--tap] [--mounted] [--timeout S] [--frames N]\n"
-               "                [--action-time S] doc.ari...\n"
+               "                [--action-time S] [--max-steps N] doc.ari...\n"
                "       ari validate [--structural-only] [--strict] [--json] doc.ari|-...\n"
                "       ari schema\n"
                "       ari info [--json] [--functions] [--backend B] [--graphics MODE]\n"
                "       ari pack DIR [-o OUT.aria] [--sign KEYFILE]   (ari pack --help)\n"
                "       ari coverage report --code-base FILE --shards DIR --lcov OUT.info ...\n"
                "                (ari coverage --help)\n"
+               "       ari fmt [--to sexp|clew] [--check] [--stdout] [--width N] doc.ari...\n"
+               "                (ari fmt --help)\n"
                "\n"
                "flags (before the document):\n"
                "%s"
@@ -244,10 +264,12 @@ int usage(int code) {
                "test runs each document headless until it calls (quit code), its tests: block\n"
                "has run, --frames N frames, or --timeout S seconds (default 30). A document\n"
                "fails when it quits non-zero, a program raises an error nothing catches (an\n"
-               "assert, say), its load fails or warns, or it times out. One line per document,\n"
-               "with what failed and in which program; --tap prints TAP. Exits 1 if any failed.\n"
+               "assert, say), its load fails or warns, or it times out. An optional requires:\n"
+               "entry this host lacks is a note, not a failure. One line per document, with\n"
+               "what failed and in which program; --tap prints TAP. Exits 1 if any failed.\n"
                "A program may run as long as the timeout (a running app allows 0.1 s), or\n"
-               "--action-time S.\n"
+               "--action-time S, and take 5000 steps, or --max-steps N (a test's own\n"
+               "max_steps: wins).\n"
                "run, snapshot and check exit with the code a document passed to (quit code).\n"
                "\n"
                "validate checks each document against the .ari schema (ari schema prints it):\n"
@@ -371,6 +393,10 @@ int print_info(const cvc::ariadne::HostOptions &o) {
     std::fprintf(stderr, "ari: %s\n", error.c_str());
     return 2;
   }
+  if (const std::string error = ari::enable_proc(app, o.proc); !error.empty()) {
+    std::fprintf(stderr, "ari: %s\n", error.c_str());
+    return 2;
+  }
   rt.register_quit(); // every document gets (quit [code])
   ari::HostInfo term;
   ari::describe_terminal(term);
@@ -408,7 +434,7 @@ cvc::ariadne::TestOutcome run_test_document(const cvc::ariadne::HostOptions &o,
   cvc::app app;
   ari::apply_exec_policy(app, o); // --exec-policy, before anything builds the scheduler
   setup_media(app, o);
-  test.limit_action_time(app);
+  test.limit_actions(app);
   ari::FtxuiBackend backend{ari::FtxuiBackend::Options{}};
   for (const auto &[name, file] : o.images) {
     try {
@@ -422,6 +448,12 @@ cvc::ariadne::TestOutcome run_test_document(const cvc::ariadne::HostOptions &o,
   ari::AppRuntime rt(app, o.prefix.empty() ? "ui.docs.ari" : o.prefix);
   rt.set_backend(backend);
   if (const std::string error = rt.enable_net(o.net); !error.empty()) {
+    test.fail(error);
+    return test.finish();
+  }
+  // Without a --proc-* flag that allows a program, proc-run is unbound here as anywhere: a test
+  // stubs it (cvc://testing/stubs.ari).
+  if (const std::string error = ari::enable_proc(app, o.proc); !error.empty()) {
     test.fail(error);
     return test.finish();
   }
@@ -449,6 +481,14 @@ cvc::ariadne::TestOutcome run_test_document(const cvc::ariadne::HostOptions &o,
     backend.render_to_string(rt.runtime(), width, height, false);
   };
   host.settle_step = [&] { rt.drain(); };
+  // A tests: case written as input steps (§13): each event as `ari run` delivers what the terminal
+  // sends, and targets found in the frame just laid out.
+  host.deliver = [&](const ari::TermEvent &ev) { backend.deliver(rt, ev); };
+  host.locate = [&](const ari::InputTarget &t, int &x, int &y) {
+    return t.by == ari::InputTarget::By::Id ? backend.find_widget(t.what, x, y)
+                                            : backend.find_text(t.what, x, y);
+  };
+  host.screen = [&] { return backend.shown_text(); };
   return test.run(rt, host);
 }
 
@@ -802,6 +842,8 @@ int main(int argc, char **argv) {
     return run_pack(std::vector<std::string>(argv + 2, argv + argc));
   if (argc >= 2 && std::string(argv[1]) == "coverage") // ACV-5 so has coverage
     return run_coverage(std::vector<std::string>(argv + 2, argv + argc));
+  if (argc >= 2 && std::string(argv[1]) == "fmt") // and fmt (fmt.h, docs/CLEW.md)
+    return ari::fmt_command(std::vector<std::string>(argv + 2, argv + argc), "ari");
 #ifdef CVC_ARIADNE_WASM_DOC
   // The browser build (ari.html over xterm.js). Opened on ?src=, the page passes a command line
   // naming the document by URL; without one, run the document baked into MEMFS (see the
@@ -855,6 +897,11 @@ int main(int argc, char **argv) {
   }
   if (o.timeout > 0 && cmd != "test") {
     std::fprintf(stderr, "ari: --timeout is for ari test\n");
+    return usage(2);
+  }
+  if (!o.input.empty() && cmd != "snapshot") {
+    std::fprintf(stderr, "ari: --input is for ari snapshot (ari test plays a tests: case written "
+                         "as a list of steps)\n");
     return usage(2);
   }
 #ifdef CVC_ARIADNE_PYTHON
@@ -940,6 +987,10 @@ int main(int argc, char **argv) {
     std::fprintf(stderr, "ari: %s\n", error.c_str());
     return 2;
   }
+  if (const std::string error = ari::enable_proc(app, o.proc); !error.empty()) {
+    std::fprintf(stderr, "ari: %s\n", error.c_str());
+    return 2;
+  }
   for (const std::string &d : o.component_paths)
     rt.add_component_path(d);
   rt.register_quit(); // on: quit and (quit [code]), e.g. from an on_signal: program
@@ -949,6 +1000,8 @@ int main(int argc, char **argv) {
   // localStorage in the browser.
   if (cmd == "run" && o.saved_settings)
     rt.set_settings_store(ari::default_settings_store(o.settings_dir));
+  if (!o.appearance.empty()) // ARIADNE_THEMES.md TH2 this run's look, the user's settings untouched
+    rt.set_appearance(o.appearance);
   std::string relayError;
   const auto relay = join_relay(app, rt, o, /*join=*/cmd != "check", relayError);
   if (!relay) {
@@ -971,12 +1024,38 @@ int main(int argc, char **argv) {
     std::fprintf(stderr, "ari: %s\n", live.error().c_str());
     return 2;
   }
+  // ARIADNE_STDIO.md 5.10 --proc-allow-any and each `*` line: said now, before any screen, and at
+  // exit with how many programs ran. Each start and exit goes to the log, without its arguments.
+  const std::vector<std::string> proc_warned =
+      ari::proc_warnings(ari::proc_host_status(app), "ari", o.doc);
+  for (const std::string &w : proc_warned) {
+    std::fprintf(stderr, "%s\n", w.c_str());
+    live.log(w);
+  }
+  const bool proc_any = ari::proc_allows_any(app);
+  const std::shared_ptr<void> proc_log =
+      ari::log_proc_events(app, [&live](const std::string &line) { live.log(line); });
+  const auto proc_summary = [&] {
+    const ari::ProcHostStatus st = ari::proc_host_status(app);
+    if (!st.enabled || cmd == "check")
+      return;
+    for (const std::string &w : proc_warned)
+      std::fprintf(stderr, "%s\n", w.c_str());
+    std::fprintf(stderr, "ari: %s: %s\n", o.doc.c_str(), ari::proc_starts_line(st).c_str());
+  };
 
   // What follows the load: check's status, snapshot's frames, or run's loop. A Python
   // program's host.run() runs it too.
-  const auto after_load = [&]() -> int {
-    if (cmd == "check")
+  const auto after_load_body = [&]() -> int {
+    if (cmd == "check") {
+      // An init: that failed fails the check, as `arisrvx check --doc` does: the document does not
+      // start as written (its error is the load's warning above; ACV-9: 4.0.19 exited 0 on it).
+      if (rt.init_failed()) {
+        std::fprintf(stderr, "ari check: %s: its init: failed\n", o.doc.c_str());
+        return rt.exit_code() != 0 ? rt.exit_code() : 1;
+      }
       return rt.exit_code(); // an init: that called (quit code)
+    }
     ari::report_running();   // the browser page: the document is loaded
 
     if (cmd == "snapshot") {
@@ -991,6 +1070,26 @@ int main(int argc, char **argv) {
           g.cell_h = o.cell_h;
         }
         backend->set_terminal_graphics(g);
+      }
+      // --input FILE (§13): read and checked before any frame, so a malformed script runs nothing.
+      ari::InputScript script;
+      if (!o.input.empty()) {
+        std::string text, error;
+        if (o.input == "-") {
+          text.assign(std::istreambuf_iterator<char>(std::cin), std::istreambuf_iterator<char>());
+        } else {
+          std::ifstream in(o.input, std::ios::binary);
+          if (!in) {
+            std::fprintf(stderr, "ari snapshot: --input %s: cannot read it\n", o.input.c_str());
+            return 2;
+          }
+          text.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+        }
+        if (!ari::parse_input_script(text, script, error)) {
+          std::fprintf(stderr, "ari snapshot: --input %s: %s\n", o.input.c_str(), error.c_str());
+          return 2;
+        }
+        rt.runtime().set_widget_ids(true); // a click: by id finds its widget
       }
       std::string frame;
       const int width = std::max(10, o.width ? o.width : 100);
@@ -1056,6 +1155,48 @@ int main(int argc, char **argv) {
         }
         settle_frame();
       }
+      // --input FILE: its steps, one a frame (input_script.h). Each frame is laid out plain, so a
+      // step finds its target in it; events go in as `ari run` delivers the terminal's. A step
+      // that fails fails the snapshot, after printing the frame it failed on. Then, as after a
+      // --click, what the steps started comes back.
+      if (!script.steps.empty() && !rt.should_close()) {
+        ari::InputHost ih;
+        ih.deliver = [&](const ari::TermEvent &ev) { backend->deliver(rt, ev); };
+        ih.locate = [&](const ari::InputTarget &t, int &x, int &y) {
+          return t.by == ari::InputTarget::By::Id ? backend->find_widget(t.what, x, y)
+                                                  : backend->find_text(t.what, x, y);
+        };
+        ih.predicate = [&](const std::string &e) { return rt.runtime().eval_predicate(e); };
+        ih.run = [&](const std::string &p, std::function<void(const std::string &)> done) {
+          rt.runtime().run_program(p, std::move(done));
+        };
+        ari::InputPlayer player(std::move(script), std::move(ih));
+        for (;;) {
+          rt.runtime().set_frame_clock(next_frame++ / fps);
+          rt.drain();
+          backend->render_to_string(rt.runtime(), width, o.height, false);
+          if (rt.should_close() || player.advance() != ari::InputPlayer::State::Running)
+            break;
+          std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        const bool failed = player.state() == ari::InputPlayer::State::Failed;
+        if (!failed && !rt.should_close()) { // the frame that shows what the last step did
+          rt.runtime().set_frame_clock(next_frame++ / fps);
+          rt.drain();
+          backend->render_to_string(rt.runtime(), width, o.height, false);
+        }
+        frame = o.ansi ? backend->render_to_string(rt.runtime(), width, o.height, true)
+                       : backend->shown_text();
+        if (failed) {
+          std::fputs(frame.c_str(), stdout);
+          std::fflush(stdout);
+          std::fprintf(stderr, "ari snapshot: --input %s: %s\n", o.input.c_str(),
+                       player.failure().c_str());
+          live.summarize(rt.take_warnings());
+          return 1;
+        }
+        settle_frame();
+      }
       if (pixels) { // Sixel draws at screen positions, so the frame starts at the top-left
         const int rows = static_cast<int>(std::count(frame.begin(), frame.end(), '\n')) + 1;
         frame = "\x1b[H\x1b[2J" + frame + backend->take_graphics() + "\x1b[" +
@@ -1068,6 +1209,9 @@ int main(int argc, char **argv) {
     }
 
     rt.set_warning_listener([&live](const std::string &w) { live(w); });
+    // A program's print while the screen is the UI's: to the log, held for the exit and counted,
+    // never over the frame (the ariadne-stdio design, IO-Q10). init:'s went out before the screen.
+    rt.set_print_listener([&live](const std::string &line) { live.print(line); });
     ari::FtxuiBackend::RunOptions run;
     if (o.fps > 0)
       run.fps = o.fps;
@@ -1077,7 +1221,12 @@ int main(int argc, char **argv) {
     run.on_start = [&] { signalRoute.emplace(app, ari::signal_route::mode::trap); };
     run.on_stop = [&] { signalRoute.reset(); };
     run.take_signal = [&] { return ari::signals_of(app).take_trapped(); };
-    run.notice = [&live] { return live.notice(); }; // the latest warning, for a few seconds
+    run.notice = [&live, proc_any] {
+      std::string n = live.notice(); // the latest warning, for a few seconds
+      if (proc_any)                  // ARIADNE_STDIO.md 5.10: as long as the document runs
+        n = n.empty() ? std::string("(runs any program)") : n + "  (runs any program)";
+      return n;
+    };
     // The screen is the document's: a URL the host cannot open in a browser (open-url, a sign-in)
     // is the document's to show, not printed over the frame.
     cvc::net::set_url_notice(app, [](const std::string &) {});
@@ -1087,7 +1236,9 @@ int main(int argc, char **argv) {
     } else {
       how = backend->run(rt, run);
     }
-    // The fullscreen screen is gone: every warning of the run, or how many went to stderr live.
+    // The fullscreen screen is gone: print writes to stdout again, and every warning of the run, or
+    // how many went to stderr live, with what the programs printed.
+    rt.set_print_listener(nullptr);
     live.summarize(rt.take_warnings());
     if (how.from_os) { // an OS signal the document didn't handle: report it the way a shell expects
       // ARIADNE_SHELL_SH17.md 4.8: the applications in processes of their own run the handlers it
@@ -1096,6 +1247,11 @@ int main(int argc, char **argv) {
       return 128 + ari::signal_number(how.signal);
     }
     return rt.exit_code();
+  };
+  const auto after_load = [&]() -> int {
+    const int status = after_load_body();
+    proc_summary(); // the exit summary's programs (ARIADNE_STDIO.md 5.10)
+    return status;
   };
 
   ari::apply_state_sets(app, o.prefix.empty() ? "ui.docs.ari" : o.prefix, o.sets); // --set

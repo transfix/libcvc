@@ -203,12 +203,18 @@ bool posted(cvc::app &app, const std::string &part) {
 // ---- the lists ------------------------------------------------------------------------------
 
 TEST(AriadneSandbox, TheFormatListIsThePlansAndNoOther) {
-  for (const char *ok :
-       {"a.ari", "a.aria", "p.png", "p.JPG", "p.jpeg", "m.glb", "m.off", "v.rawiv", "v.mrc",
-        "c.contour", "c.ser", "c.cvcc", "g.vgr", "t.json", "mol.pdb", "mol.cif", "mol.mmcif",
-        "clip.mp4", "https://x.org/a/terrain.json#sha256=ab"})
+  for (const char *ok : {"a.ari",     "a.aria",   "p.png",
+                         "p.JPG",     "p.jpeg",   "m.glb",
+                         "m.off",     "m.ply",    "m.STL",
+                         "v.rawiv",   "v.mrc",    "c.contour",
+                         "c.ser",     "c.cvcc",   "g.vgr",
+                         "t.json",    "mol.pdb",  "mol.cif",
+                         "mol.mmcif", "clip.mp4", "https://x.org/a/terrain.json#sha256=ab"})
     EXPECT_EQ(sandbox_format_refusal(ok), "") << ok;
-  for (const char *off : {"m.obj", "m.vtk", "m.ply", "m.stl", "m.fbx", "v.raw", "p.gif", "p.tiff",
+  EXPECT_EQ(sandbox_format_refusal("m.ply", "mesh"), "");
+  EXPECT_EQ(sandbox_format_refusal("m.stl", "mesh"), "");
+  // A model that can name another file (an .obj its .mtl, a .gltf its buffers) is not on it.
+  for (const char *off : {"m.obj", "m.gltf", "m.dae", "m.vtk", "m.fbx", "v.raw", "p.gif", "p.tiff",
                           "a.zip", "a.yaml", "s.svg", "clip.webm"}) {
     const std::string why = sandbox_format_refusal(off);
     EXPECT_TRUE(contains(why, off) && contains(why, "ARIADNE_SHELL.md 4.12")) << off << ": " << why;
@@ -413,7 +419,7 @@ TEST(AriadneSandbox, ItSeesAndStopsOnlyItsOwnProcesses) {
   EXPECT_EQ(val(app, box + ".lists_theirs"), "no");
   EXPECT_EQ(val(app, box + ".lists_mine"), "yes");
   EXPECT_EQ(val(app, box + ".inspect"), "true");
-  for (const char *verb : {"kill", "pause", "resume"}) {
+  for (const char *verb : {"kill", "pause", "resume", "snapshot"}) {
     const std::string how = run_in(art, box, "(" + std::string(verb) + " " + theirs + ")");
     EXPECT_TRUE(contains(how, "PermissionError: " + std::string(verb) + ": process " + theirs +
                                   " is not this sandboxed document's"))
@@ -431,6 +437,39 @@ TEST(AriadneSandbox, ItSeesAndStopsOnlyItsOwnProcesses) {
   EXPECT_TRUE(contains(many, "PermissionError: spawn: a sandboxed document")) << many;
   EXPECT_LE(live_in(app, "includes.box"), kSandboxMaxProcesses);
   EXPECT_TRUE(contains(many, std::to_string(kSandboxMaxProcesses) + " processes")) << many;
+  // A restore starts a process too: at the cap, one is refused.
+  const std::string restored = run_in(
+      art, box,
+      "(restore (snapshot (get-attr (nth (collections.filter (ps) (lambda (r) (not (= (get-attr r "
+      "\"pid\") (self-pid))))) 0) \"pid\")))");
+  EXPECT_TRUE(contains(restored, "PermissionError: restore: a sandboxed document")) << restored;
+  EXPECT_LE(live_in(app, "includes.box"), kSandboxMaxProcesses);
+}
+
+// A sandboxed document moves its own processes (snapshot and restore are sandbox-safe): the moved
+// child ends as it would have. An action's child has the action's caps (5000 steps by default), a
+// restored one too: the child sums 1..40, well within them.
+TEST(AriadneSandbox, ItMovesItsOwnProcesses) {
+  cvc::app app;
+  Loaded doc(app, "shell", "processes");
+  AppRuntime &art = doc.art;
+  const std::string box = "shell.includes.box";
+  ASSERT_EQ(set_scope_principal(app, box, as("remote:https://apps.example.org")), "");
+  ASSERT_EQ(run_in(art, box,
+                   "(begin (state-set \"has\" (and (has? \"snapshot\") (has? \"restore\")))"
+                   " (set c (spawn \"(begin (set n 0) (set i 0) (while (< i 40) (begin (set i "
+                   "(+ i 1)) (set n (+ n i)))) (state-set \\\"sum\\\" n))\"))"
+                   " (sleep 0)"
+                   " (state-set \"moved\" (restore (snapshot c #t))))"),
+            "");
+  EXPECT_EQ(val(app, box + ".has"), "true");
+  EXPECT_FALSE(val(app, box + ".moved").empty());
+  for (int i = 0; i < 200 && val(app, box + ".sum").empty(); ++i)
+    art.drain();
+  if (val(app, box + ".sum").empty())
+    run_in(art, box,
+           "(state-set \"info\" (str (inspect " + val(app, box + ".moved") + ")))"); // why not
+  EXPECT_EQ(val(app, box + ".sum"), "820") << val(app, box + ".info");
 }
 
 TEST(AriadneSandbox, ItsChannelsAreItsOwn) {
@@ -484,6 +523,73 @@ TEST(AriadneSandbox, ItsChannelsAreItsOwn) {
   EXPECT_NE(val(app, box + ".second").substr(val(app, box + ".second").size() - 16), nonce);
   // The shell's own programs are not sandboxed.
   EXPECT_EQ(run_in(art, "shell", "(msg-pending \"oidc#txwtf\")"), "");
+}
+
+// IO-2: spawn-opts names a child's stdio channels, and they are checked as the sandbox checks its
+// msg verbs (the critic's blocking issue: a '/x' stdin would bind the child to the app-global key
+// "x", and its (read-line) would then pass on the raw name). spawn-opts counts toward the cap as
+// spawn does, and spawn-isolated-opts is refused as spawn-isolated is.
+TEST(AriadneSandbox, SpawnOptsKeepsItsChannelsAndItsCap) {
+  cvc::app app;
+  AppRuntime art(app, "shell");
+  const std::string box = "shell.includes.box";
+  ASSERT_EQ(set_scope_principal(app, box, as("file:/tmp/apps")), "");
+  for (const char *program :
+       {"(spawn-opts (dict \"stdio\" (dict \"stdin\" \"/x\")) \"(read-line)\")",
+        "(spawn-opts (dict \"stdio\" (dict \"stdout\" \"/x\")) \"(print 1)\")"}) {
+    const std::string how = run_in(art, box, program);
+    EXPECT_TRUE(contains(how, "PermissionError: spawn-opts: the channel '/x'")) << how;
+    EXPECT_TRUE(contains(how, "file:/tmp/apps")) << how;
+  }
+  const std::string iso = run_in(art, box, "(spawn-isolated-opts (dict) \"1\")");
+  EXPECT_TRUE(contains(iso, "PermissionError: spawn-isolated-opts: not allowed in a sandbox"))
+      << iso;
+  // ... and has? does not see it, as it does not see spawn-isolated.
+  ASSERT_EQ(run_in(art, box,
+                   "(state-set \"has\" (json-encode (list (has? \"spawn-isolated-opts\")"
+                   " (has? \"spawn-isolated\") (has? \"spawn-opts\"))))"),
+            "");
+  EXPECT_EQ(val(app, box + ".has"), "[false,false,true]");
+  // Its own channel it may name.
+  ASSERT_EQ(run_in(art, box,
+                   "(begin (spawn-opts (dict \"stdio\" (dict \"stdout\" \"mine\")) \"(print 5)\")"
+                   " (state-set \"got\" (get-attr (msg-recv \"mine\") \"payload\")))"),
+            "");
+  EXPECT_EQ(val(app, box + ".got"), "5\n");
+  cvc::state::instance(app)("ariadne.limits.action_max_time").value(30.0);
+  const std::string many =
+      run_in(art, box,
+             "(begin (set i 0) (while (< i 100) (spawn-opts (dict) \"(while t (await #f))\")"
+             " (set i (+ i 1))))");
+  EXPECT_TRUE(contains(many, "PermissionError: spawn-opts: a sandboxed document")) << many;
+  EXPECT_LE(live_in(app, "includes.box"), kSandboxMaxProcesses);
+}
+
+// IO-2 (review): a sandboxed document may not close a channel granted to it read-only (IO-1), and
+// neither may a child it gives that grant to as stdin: spawn-opts keeps the grant read-only there.
+TEST(AriadneSandbox, SpawnOptsReadOnlyGrantAsStdinCannotBeClosed) {
+  cvc::app app;
+  AppRuntime art(app, "shell");
+  const std::string box = "shell.includes.box";
+  ASSERT_EQ(set_scope_principal(app, box, as("file:/tmp/apps")), "");
+  const std::string key = "shell.channels.feed";
+  cvc::state &grant = cvc::state::instance(app)(box + ".channels.feed");
+  grant.linkTo(key, cvc::state::link_mode::transparent);
+  grant.setLinkWritable(false);
+  const std::string own = run_in(art, box, "(msg-close \"feed\" \"gone\" \"x\")");
+  EXPECT_TRUE(contains(own, "PermissionError: msg-close")) << own;
+  ASSERT_EQ(run_in(art, box,
+                   "(spawn-opts (dict \"stdio\" (dict \"stdin\" \"feed\")) \"(state-set \\\"how\\\""
+                   " (try (begin (msg-close \\\"stdin\\\" \\\"gone\\\" \\\"x\\\") \\\"closed\\\")"
+                   " (catch (PermissionError e) \\\"refused\\\")))\")"),
+            "");
+  const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+  while (val(app, box + ".how").empty() && std::chrono::steady_clock::now() < until) {
+    art.drain();
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  EXPECT_EQ(val(app, box + ".how"), "refused");
+  EXPECT_EQ(app.exec_scheduler().channel_closed(key), nullptr) << key << " is still open";
 }
 
 // No singletons: each app's principals and grants are its own.
@@ -569,8 +675,8 @@ TEST(AriadneSandbox, AProgramHostConfinesAProgramWithoutARuntime) {
   std::vector<int> children;
   {
     const std::shared_ptr<ProgramContext> pc = context(box);
-    const se::spawn_setup child =
-        host.spawn_child(pc->ictx, pc->notify, pc->held, nullptr, &children);
+    const se::spawn_setup child = host.spawn_child(pc->ictx, pc->notify, pc->held, pc->no_programs,
+                                                   pc->proc_grant, nullptr, &children);
     EXPECT_TRUE(contains(run_env(child.env, box, "(host-verb)"), "PermissionError: host-verb"));
   }
   // A local scope keeps what its host binds.
@@ -880,6 +986,85 @@ root:
   EXPECT_EQ(status, "refused");
   EXPECT_TRUE(contains(error("obj"), "its scene's 'model': 'm.obj' is a .obj file"))
       << error("obj");
+}
+
+// A PLY or STL model names no other file, so a sandboxed document's scene and data: may read one,
+// from its bytes as a stranger's (read_untrusted_model), with the path confinement every format
+// has: one inside its own directory loads, and one outside it refuses the mount, named
+// (ariadne-components' earth: its globe, shell and sphere are .ply files).
+TEST_F(MountFixture, APlyOrStlModelLoadsFromItsOwnDirectoryOnly) {
+  rt().set_scene_capable(true);
+  const std::string ply = "ply\nformat ascii 1.0\nelement vertex 3\nproperty float x\n"
+                          "property float y\nproperty float z\nelement face 1\n"
+                          "property list uchar int vertex_indices\nend_header\n"
+                          "0 0 0\n1 0 0\n0 1 0\n3 0 1 2\n";
+  write_file(dir, "apps/earth/globe.ply", ply);
+  write_file(dir, "apps/earth/tri.stl",
+             "solid t\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\n"
+             "endloop\nendfacet\nendsolid t\n");
+  write_file(dir, "private/out.ply", ply);
+  const fs::path in = write_file(dir, "apps/in.ari", R"(meta: { name: In, min_libcvc: "0.0.0" }
+data:
+  m: earth/globe.ply
+scene:
+  nodes:
+    - id: globe
+      source: { file: earth/globe.ply }
+    - id: tri
+      source: { file: earth/tri.stl }
+root:
+  - text: hi
+)");
+  const std::string status = open("in", in);
+  if (contains(error("in"), "gl.scene"))
+    GTEST_SKIP() << "this host build refuses a scene before the sandbox looks: " << error("in");
+  ASSERT_EQ(status, "open") << error("in");
+  // The dataset reads, through the data store's mesh decoder.
+  const std::string at = "ui.shell.includes.in.data.m";
+  ASSERT_TRUE(pump_until(rt(), [&] {
+    const std::string s = data_status(app, at);
+    return s == "ready" || s == "error";
+  }));
+  EXPECT_EQ(data_status(app, at), "ready") << val(app, DataStore::of(app)->resolve(at) + ".error");
+  // So do the scene's nodes, through the scene's readers, each a stranger's.
+  std::vector<Runtime::SceneMount> scenes;
+  ASSERT_TRUE(pump_until(rt(), [&] { return rt().scene_mounts(scenes) && !scenes.empty(); }));
+  std::size_t read = 0;
+  for (const Runtime::SceneMount &sm : scenes)
+    for (const SceneNode &n : sm.scene->scene.nodes) {
+      ASSERT_NE(n.sandbox, nullptr) << n.id << " is read as a stranger's";
+      cvc::geometry geom;
+      std::shared_ptr<const cvc::height_field> field;
+      std::vector<std::string> warnings;
+      EXPECT_TRUE(read_scene_node_geometry(app, n, geom, field, &warnings))
+          << n.id << ": " << (warnings.empty() ? std::string() : warnings.back());
+      EXPECT_EQ(geom.points().size(), 3u) << n.id;
+      ++read;
+    }
+  EXPECT_EQ(read, 2u);
+  // One outside its directory refuses the mount, whether the scene or a dataset names it.
+  const fs::path out = write_file(dir, "apps/out.ari", R"(meta: { name: Out, min_libcvc: "0.0.0" }
+scene:
+  nodes:
+    - id: globe
+      source: { file: ../private/out.ply }
+root:
+  - text: hi
+)");
+  EXPECT_EQ(open("out", out), "refused");
+  EXPECT_TRUE(contains(error("out"), "its scene's 'globe': '../private/out.ply' is outside its "
+                                     "own directory"))
+      << error("out");
+  const fs::path out_data =
+      write_file(dir, "apps/outd.ari", R"(meta: { name: Outd, min_libcvc: "0.0.0" }
+data:
+  m: ../private/out.ply
+root:
+  - text: hi
+)");
+  EXPECT_EQ(open("outd", out_data), "refused");
+  EXPECT_TRUE(contains(error("outd"), "data.m: '../private/out.ply' is outside its own directory"))
+      << error("outd");
 }
 
 // A mount granted (data-save) and (data-save-files) saves in its own directory: a relative FILE
@@ -1836,8 +2021,8 @@ public:
     cvc::net::HttpResponse r;
     r.ok = true;
     r.status = 200;
-    r.body = "ply\nformat ascii 1.0\nend_header\n";
-    r.canonical_url = req.url.substr(0, req.url.rfind('/')) + "/elsewhere.ply";
+    r.body = "v 0 0 0\n";
+    r.canonical_url = req.url.substr(0, req.url.rfind('/')) + "/elsewhere.obj";
     return r;
   }
 };
@@ -1854,7 +2039,7 @@ TEST(AriadneSandbox, ARedirectedDatasetIsCheckedByItsNewName) {
   ASSERT_TRUE(store->wait(node, 20.0) || data_status(app, node) == "error");
   EXPECT_EQ(data_status(app, node), "error");
   const std::string why = val(app, node + ".error");
-  EXPECT_TRUE(contains(why, "elsewhere.ply") && contains(why, "ARIADNE_SHELL.md 4.12")) << why;
+  EXPECT_TRUE(contains(why, "elsewhere.obj") && contains(why, "ARIADNE_SHELL.md 4.12")) << why;
 }
 
 // A heightfield's DEM is a file the scene reads, checked as the others are.
@@ -1924,6 +2109,83 @@ root:
     EXPECT_EQ(val(app, "ui.shell.apps.boxed.badge"), own ? "not isolated" : "");
   }
   fs::remove_all(dir);
+}
+
+// --- IO-1b (tee:) ---
+
+// IO-1b (review io1b-tee-sandbox-2): a document's tee: is checked once, in its own scope, when it
+// loads. A sandboxed module that sends on its parent's teed channel, through the channel its load:
+// granted, gets the parent's copies; its send, close and stats are never refused for them.
+TEST(AriadneSandbox, AModuleSendingThroughAGrantGetsItsParentsCopies) {
+  const TempPath dir("ariadne_sandbox_tee_grant");
+  write_file(dir, "tool.ari", "root:\n  - text: tool\n");
+  const fs::path doc = write_file(dir, "doc.ari",
+                                  "meta: { name: Doc, min_libcvc: \"0.0.0\" }\n"
+                                  "channels:\n"
+                                  "  - {channel: out, tee: [log]}\n"
+                                  "  - {channel: log}\n"
+                                  "root:\n"
+                                  "  - load: tool.ari\n"
+                                  "    as: box\n"
+                                  "    channels: {out: out}\n");
+  cvc::app app;
+  NullBackend be;
+  AppRuntime art(app, "shell");
+  art.set_backend(be);
+  for (const std::string &w : art.load(doc.string()))
+    EXPECT_FALSE(contains(w, "tee")) << w;
+  art.runtime().render(); // wires the load's grant (its channels: link to the parent's `out`)
+  art.runtime().render();
+  const std::string box = "shell.includes.box";
+  ASSERT_EQ(set_scope_principal(app, box, as("file:/tmp/apps")), "");
+  EXPECT_EQ(run_in(art, box, R"((state-set "got"
+      (try (begin (msg-send "out" "x")
+                  (json-encode (list (get-attr (msg-stats "out") "copies"))))
+           (catch (PermissionError e) (get-attr e "message")))))"),
+            "");
+  EXPECT_EQ(val(app, box + ".got"), "[1]");
+  EXPECT_EQ(run_in(art, "shell", R"((state-set "counts"
+      (json-encode (list (msg-pending "out") (msg-pending "log")))))"),
+            "");
+  EXPECT_EQ(val(app, "shell.counts"), "[1,1]") << "the send, and its copy in the parent's log";
+  clear_scope_principal(app, box);
+}
+
+// ... and a sandboxed document's own '/' copy is left out when it loads, named, while its sends
+// and its other copies go on (a sandboxed program never names a '/' channel).
+TEST(AriadneSandbox, ASandboxedDocumentsGlobalCopyIsLeftOutWhenItLoads) {
+  const TempPath dir("ariadne_sandbox_tee_global");
+  const fs::path doc = write_file(dir, "doc.ari",
+                                  "meta: { name: Doc, min_libcvc: \"0.0.0\" }\n"
+                                  "channels:\n"
+                                  "  - {channel: out, tee: [/bus, log]}\n"
+                                  "  - {channel: log}\n"
+                                  "  - {channel: bus, global: true}\n"
+                                  "root:\n"
+                                  "  - text: hi\n");
+  cvc::app app;
+  ASSERT_EQ(set_scope_principal(app, "boxdoc", as("file:/tmp/apps")), "");
+  {
+    NullBackend be;
+    AppRuntime art(app, "boxdoc");
+    art.set_backend(be);
+    std::string warned;
+    for (const std::string &w : art.load(doc.string()))
+      if (contains(w, "tee"))
+        warned += w + "\n";
+    EXPECT_TRUE(contains(warned, "'/bus' is left out")) << warned;
+    EXPECT_TRUE(contains(warned, "file:/tmp/apps")) << warned;
+    EXPECT_FALSE(contains(warned, "'log'")) << warned;
+    EXPECT_EQ(run_in(art, "boxdoc", R"((state-set "got"
+      (try (begin (msg-send "out" "x")
+                  (json-encode (list (msg-pending "out") (msg-pending "log")
+                                     (get-attr (msg-stats "out") "copies"))))
+           (catch (PermissionError e) (get-attr e "message")))))"),
+              "");
+    EXPECT_EQ(val(app, "boxdoc.got"), "[1,1,1]");
+    EXPECT_EQ(app.exec_scheduler().pending_message_count("bus"), 0u);
+  }
+  clear_scope_principal(app, "boxdoc");
 }
 
 // --- S2c (F2) ---

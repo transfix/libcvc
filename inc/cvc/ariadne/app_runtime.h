@@ -32,6 +32,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -251,17 +252,30 @@ public:
 
   // docs/roadmap/ARIADNE_SHELL.md 4.13 (SH16): keep what the document's saved: block names across
   // runs in `store` (saved_settings.h), under its meta.name: the leaves under those keys, and its
-  // applications' remembered answers, budgets and settings pages, each under its principal and its
-  // document. Off (null, the default) unless called, and nothing is kept for a document without a
-  // saved: block; ari run and arigl call it unless --no-saved-settings. Call before load().
+  // applications' remembered answers, budgets, settings pages and own saved: keys
+  // (transfix/libcvc#2030), each under its principal and its document. Off (null, the default)
+  // unless called, and nothing is kept for a document without a saved: block; ari run and arigl
+  // call it unless --no-saved-settings. Call before load().
   //
   // load() writes the kept leaves back after the document's state: and before its init:, and each
-  // application's record goes back as it opens (its answers before they are read, its budget and
-  // values before its init:). What changes is written back, the whole text in one step, at most
-  // four times a second from drain(), and when this runtime goes. What the store refuses (a file
-  // another user owns, or others can write) is posted to the feed, and nothing is read from it or
-  // written over it.
+  // application's record goes back as it opens (its answers before they are read, its budget,
+  // values and saved: keys' leaves before its init:). While a document's settings are kept, the
+  // saved.mounted capability holds. What changes is written back, the whole text in one step, at
+  // most four times a second from drain(), and when this runtime goes. What the store refuses (a
+  // file another user owns, or others can write) is posted to the feed, and nothing is read from it
+  // or written over it.
   void set_settings_store(std::shared_ptr<SettingsStore> store);
+
+  // ---- the look (docs/roadmap/ARIADNE_THEMES.md section 4) ----
+  // The system's mode as the host tells it (4.4): "dark", "light", or "" when it cannot
+  // (Runtime::set_system_appearance).
+  void set_system_appearance(const std::string &mode);
+  // --appearance: `default`, an installed theme's id, or a theme document's path (relative to the
+  // working directory) or URI, drawn this run in place of the user's theme and without their
+  // overrides; their settings are left as they are (Runtime::set_appearance_override). "" draws
+  // theirs. A theme document given to load() as the document is drawn this way too, in the
+  // appearance gallery (cvc://components/appearance_gallery.ari, Q15).
+  void set_appearance(const std::string &theme);
   // Write what changed since the last write now. "" or what went wrong (also posted).
   std::string save_settings();
   // Where the document's settings are kept: a path or localStorage['...']; "" when nothing is.
@@ -286,9 +300,12 @@ public:
   // such a document (arisrvx check) asks here. False before a load, and when load() threw.
   bool init_failed() const;
 
-  // The last load()ed document's tests: block, name -> program in document order (`ari test`
-  // runs each with runtime().run_program).
-  const std::vector<std::pair<std::string, std::string>> &tests() const;
+  // The last load()ed document's tests: block, in document order (`ari test` runs each with
+  // runtime().run_program, under its own step cap when it has one).
+  const std::vector<TestSpec> &tests() const;
+  // Its tests: cases written as a list of input steps (docs/ARIADNE.md §13), by name. Each has an
+  // empty program in tests(): `ari test` plays the script in its place.
+  const std::map<std::string, InputScript> &test_inputs() const;
 
   // Mount a programmatically-built widget tree instead of a file. Applied next frame. Host thread,
   // outside a pump (Runtime::set_root).
@@ -349,6 +366,12 @@ public:
   // `listener` once per new warning, on the drain's thread; take_warnings() still returns every
   // one, so a host can both report them live and summarize them at exit. Null stops it.
   void set_warning_listener(std::function<void(const std::string &)> listener);
+  // Hear each line a program prints, while the host's full-screen UI owns stdout (the
+  // ariadne-stdio design, IO-Q10). With a listener, every program's print goes to the Runtime's
+  // queue in place of stdout (Runtime::set_print_capture), and drain() calls `listener` once per
+  // line, oldest first, on the drain's thread; lines the queue dropped are counted in a warning.
+  // Null: print writes to stdout again, once the lines still queued have gone to the old one.
+  void set_print_listener(std::function<void(const std::string &)> listener);
   // A host extension's warning (a scripting engine's), reported as the runtime's own are: to the
   // listener now, and in the next take_warnings().
   void add_warning(std::string warning);
@@ -394,11 +417,22 @@ public:
   }
   // The world held, for a host that reaches into it (its vehicles, its holon) between frames, until
   // the lock goes; an empty lock when no holon steps it (nothing else does then). A thread that
-  // holds it (a host function inside the frame) takes it again at once.
+  // holds it (a host function inside the frame) takes it again at once. A world stepped outside
+  // this runtime (set_world_external) is held by the hold its stepper gave (set_world_hold).
   world_worker::frame_lock lock_world() {
-    world_worker *w = running_worker();
-    return w ? w->lock() : world_worker::frame_lock{};
+    if (world_worker *w = running_worker())
+      return w->lock();
+    return world_worker::frame_lock(worldHold_);
   }
+  // The lock of a world whose host steps it itself on one thread while others reach into it
+  // (world_worker::make_hold: arisrv, whose holon steps its server document's world, held around
+  // each step): lock_world() takes it when no worker of this runtime steps the world, and so does
+  // each drain. Set it before other threads reach in; null: none.
+  void set_world_hold(std::shared_ptr<world_worker::hold_state> hold) {
+    worldHold_ = std::move(hold);
+  }
+  // Whether lock_world() holds anything: a worker steps the world, or a host gave its hold.
+  bool world_held() const { return running_worker() != nullptr || worldHold_ != nullptr; }
   // OW7g: the world of the mounted scene at sub-prefix `sub` that this runtime runs (no adapter
   // draws it), and the holon it steps in (set_world_holon). Null when it runs none there.
   SceneWorld *mount_world(const std::string &sub) const;
@@ -427,6 +461,12 @@ public:
   // Problems warn (take_warnings). False when there was no world to rebuild (the clock and the
   // counter still restart).
   bool restart_world();
+  // The same at another rate (HZ, a world's rate; ARIADNE_WORLDS.md section 18.9): the world clock
+  // put on HZ's quantum (sim_clock_config, keeping its speed; at tick 0), then the world rebuilt
+  // on it (SceneWorld::restart at that quantum: its physics steps and the vehicles' navigator tick
+  // whole quanta of it). False for a rate that is not a world's (the world is left as it was), or
+  // no world to rebuild.
+  bool restart_world_at(double hz);
   // Pause or run the scene's clock through its pause key (<prefix>.sim.paused by default), as a
   // document's pause button does. Paused, it runs only the steps step_world asks for, so N
   // requests run the same N steps however fast the host drains (a gym, a test). Nothing happens
@@ -435,6 +475,9 @@ public:
 
 private:
   void ensure_intrinsics(); // lazily install the verbs' providers (rt_.add_program_intrinsics)
+  // ARIADNE_THEMES.md 3.1 (Q15): when the file at `path` is a theme document, the appearance
+  // gallery's path, with the theme set as this run's look; else "".
+  std::string theme_gallery_for(const std::string &path);
 
   cvc::app &app_;
   std::string prefix_;
@@ -450,6 +493,7 @@ private:
   bool workerTried_ = false;
   double worldMaxLag_ = 0.0;
   world_worker::frame_lock drainLock_;
+  std::shared_ptr<world_worker::hold_state> worldHold_; // set_world_hold
   void start_world_holon(); // drain_end: the holon, once the world has been followed once
   void stop_world_holon();  // before the world goes
   std::shared_ptr<const world_rules> avatarRules_; // avatar_rules
@@ -574,6 +618,8 @@ private:
   std::function<void(const std::string &)> warningListener_; // set_warning_listener
   void post_warning(const std::string &warning);             // §5.24 to the app's feed
   void collect_warnings(); // the Runtime's new warnings -> pendingWarnings_, each to the listener
+  std::function<void(const std::string &)> printListener_; // set_print_listener
+  void collect_prints(); // the Runtime's queued print lines, each to printListener_
   std::vector<Widget> hostMenus_;            // set_host_menus: put in every mounted tree
   UiSizeControl hostUiSize_;                 // set_host_ui_size: the Controls window's first row
   // The Controls window's Display rows (hostUiSize_), ahead of everything else in it.
@@ -594,11 +640,12 @@ private:
   std::string invocation_;
   bool validateArgs_ = true;
   bool hasArgsBlock_ = false;
-  bool initFailed_ = false;                                // init_failed
-  std::vector<std::pair<std::string, std::string>> tests_; // the document's tests: block
-  std::vector<LoadHook> loadHooks_;                        // add_load_hook, in order
-  std::vector<std::function<void()>> frameHooks_;          // add_frame_hook, in order
-  std::vector<MountHook> mountHooks_;                      // add_mount_hook, in order
+  bool initFailed_ = false;                        // init_failed
+  std::vector<TestSpec> tests_;                    // the document's tests: block
+  std::map<std::string, InputScript> test_inputs_; // ... its scripted cases (§13)
+  std::vector<LoadHook> loadHooks_;                // add_load_hook, in order
+  std::vector<std::function<void()>> frameHooks_;  // add_frame_hook, in order
+  std::vector<MountHook> mountHooks_;              // add_mount_hook, in order
   // load()'s part for them: unload what the last document loaded, then hand each its block.
   void run_script_blocks(LoadResult &lr, const std::string &path);
   // docs/roadmap/ARIADNE_SHELL.md 4.13 (SH16) what this runtime keeps across runs

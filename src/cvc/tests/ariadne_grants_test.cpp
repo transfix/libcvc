@@ -22,6 +22,7 @@
 #include <cvc/ariadne/loader.h>
 #include <cvc/ariadne/mount_scene.h> // a mount's datasets
 #include <cvc/ariadne/principal.h>
+#include <cvc/ariadne/requires.h> // is_optional_requirement_warning
 #include <cvc/ariadne/widget.h>
 #include <cvc/core/app.h>
 #include <cvc/core/notify.h>
@@ -41,11 +42,27 @@ namespace fs = std::filesystem;
 namespace {
 
 // A backend that draws nothing and records the windows and fields the walk asks for. It can play
-// the focus (the window titled `focused`, when `reports` is on) and a text field holding the
-// keyboard (the field whose state key is `typing_in`), as ImGui reports them.
+// the focus (the window titled `focused`, or whose backend id it is, when `reports` is on) and a
+// text field holding the keyboard (the field whose state key is `typing_in`), as ImGui reports
+// them. focus_next_window makes the next window begun the focused one and focus_main_view leaves
+// none; each is logged by the window it applied to (ARIADNE_SHELL_SH20.md 5.7). It presses the
+// button labelled `press`.
 struct FocusBackend : Backend {
   bool reports = false;
-  std::string focused;   // the title of the window that has the focus
+  std::string press;
+  std::vector<std::string> log; // "focus:T", "lift:T", "unfocused:T" by title; "main"
+  bool focus_next = false, lift_next = false, unfocused_next = false;
+  void focus_next_window() override { focus_next = true; }
+  void raise_next_window() override { lift_next = true; }
+  void next_window_unfocused() override { unfocused_next = true; }
+  void focus_main_view() override {
+    log.emplace_back("main");
+    focused.clear();
+  }
+  bool logged(const std::string &e) const {
+    return std::find(log.begin(), log.end(), e) != log.end();
+  }
+  std::string focused;   // the title (or backend id) of the window that has the focus
   std::string hovered;   // ... that the pointer is over
   std::string typing_in; // the state key of the text field being typed into
   std::vector<std::string> windows;
@@ -66,19 +83,34 @@ struct FocusBackend : Backend {
   void begin_frame() override { windows.clear(); }
   bool begin_main_menu_bar() override { return true; }
   void end_main_menu_bar() override {}
-  std::vector<std::string> menus; // the menus begun: a tray icon is one, with no tray
+  std::vector<std::string> menus;  // the menus begun: a tray icon is one, with no tray
+  std::vector<std::string> marked; // those drawn with the attention mark (SH20 F2)
   bool begin_menu(const char *label) override {
     menus.emplace_back(label);
     return false;
+  }
+  bool begin_menu_with(const char *label, const MenuItemLook &look) override {
+    if (look.attention)
+      marked.emplace_back(label);
+    return begin_menu(label);
   }
   bool began_menu_with(const std::string &part) const {
     return std::any_of(menus.begin(), menus.end(),
                        [&](const std::string &m) { return m.find(part) != std::string::npos; });
   }
   void end_menu() override {}
-  bool begin_window(const char *title, const char *, const Size &, float, bool *) override {
+  bool begin_window(const char *title, const char *id, const Size &, float, bool *) override {
     windows.emplace_back(title);
-    last_focused = reports && focused == title;
+    if (focus_next) {
+      log.push_back(std::string("focus:") + title);
+      focused = id ? id : title;
+    }
+    if (lift_next)
+      log.push_back(std::string("lift:") + title);
+    if (unfocused_next)
+      log.push_back(std::string("unfocused:") + title);
+    focus_next = lift_next = unfocused_next = false;
+    last_focused = reports && !focused.empty() && (focused == title || (id && focused == id));
     last_hovered = hovered == title;
     return true;
   }
@@ -97,7 +129,12 @@ struct FocusBackend : Backend {
     texts.push_back(std::string(l) + ": " + v);
   }
   void separator() override {}
-  bool button(const char *) override { return false; }
+  bool button(const char *label) override {
+    if (press.empty() || press != label)
+      return false;
+    press.clear();
+    return true;
+  }
   bool menu_item_action(const char *) override { return false; }
   BoolEdit menu_item_toggle(const char *, bool) override { return {}; }
   BoolEdit checkbox(const char *, bool) override { return {}; }
@@ -230,8 +267,9 @@ TEST(AriadneGrants, TheTokensAndWhatADocumentAloneHolds) {
   EXPECT_TRUE(is_grant_token("access.settings.read"));
   EXPECT_FALSE(is_grant_token("gl.scene")) << "a host's capability, not a grant";
   EXPECT_FALSE(is_grant_token("delegate.nothing"));
-  for (const char *t : {"delegate.keys", "delegate.pointer", "delegate.signals", "extend.menubar",
-                        "extend.tray", "extend.context_menu", "extend.settings", "net.origin"})
+  for (const char *t :
+       {"delegate.keys", "delegate.pointer", "delegate.signals", "extend.menubar", "extend.tray",
+        "extend.context_menu", "extend.settings", "net.origin", "proc.run"})
     EXPECT_TRUE(held_alone(t)) << t;
   for (const char *t : {"access.settings", "access.settings.read", "request.main_view",
                         "request.main_window", "request.open"})
@@ -328,6 +366,118 @@ TEST(AriadneGrants, AGrantNeverWidensDownTheTree) {
   EXPECT_FALSE(passed.has("access.settings")) << "it did not ask for it, so it does not hold it";
 }
 
+// ── proc.run (docs/roadmap/ARIADNE_STDIO.md 5.10, IO-9a) ────────────────────────────────────────
+
+// An entry names a program, meaning every one of the host's lines for it, or one of the host's
+// lines as written; its words are compared with one space between them.
+TEST(AriadneGrants, ProcRunEntriesAreProgramsOrLines) {
+  EXPECT_EQ(proc_entry("  git   log -n {int} "), "git log -n {int}");
+  EXPECT_EQ(proc_entry("\tgit\n"), "git");
+  EXPECT_EQ(proc_entry_program("git log -n {int}"), "git");
+  EXPECT_EQ(proc_entry_program("C:/tools/x.exe a"), "C:/tools/x.exe");
+  EXPECT_TRUE(proc_entry_covers("git", "git log -n {int}")) << "a program covers its lines";
+  EXPECT_TRUE(proc_entry_covers("git", "git"));
+  EXPECT_TRUE(proc_entry_covers("git log -n {int}", "git  log -n {int}"));
+  EXPECT_FALSE(proc_entry_covers("git log -n {int}", "git")) << "a line does not cover its program";
+  EXPECT_FALSE(proc_entry_covers("git log -n {int}", "git status"));
+  EXPECT_FALSE(proc_entry_covers("gitk", "git status"));
+  EXPECT_FALSE(proc_entry_covers("", "git"));
+}
+
+TEST(AriadneGrants, ProcRunIsATokenThatTakesAList) {
+  EXPECT_TRUE(is_grant_token("proc.run"));
+  GrantBuilder b;
+  const std::vector<std::string> lines{"git", "convert  {path} -resize {int}x{int} {path}"};
+  EXPECT_EQ(b.add("proc.run", &lines), "");
+  const GrantSet g = b.take();
+  EXPECT_TRUE(g.has("proc.run"));
+  EXPECT_FALSE(g.every_program);
+  EXPECT_EQ(g.programs,
+            (std::vector<std::string>{"git", "convert {path} -resize {int}x{int} {path}"}));
+  EXPECT_TRUE(g.covers_program("git status --short"));
+  EXPECT_TRUE(g.covers_program("convert {path} -resize {int}x{int} {path}"));
+  EXPECT_FALSE(g.covers_program("convert")) << "one of its lines is not the whole program";
+  EXPECT_FALSE(g.covers_program("rm *"));
+  GrantBuilder bare;
+  bare.add("proc.run");
+  EXPECT_TRUE(bare.take().every_program) << "a bare token covers what the document asks for";
+  GrantBuilder bad;
+  const std::vector<std::string> empty{"  "};
+  EXPECT_NE(bad.add("proc.run", &empty), "") << "an empty entry";
+  EXPECT_FALSE(bad.take().every_program) << "a list of nothing grants nothing";
+  EXPECT_TRUE(bad.take().programs.empty());
+}
+
+// A mount holds the entries it asks for that its grant covers. A program it asks for, from a grant
+// that lists only some of that program's lines, is narrowed to those lines.
+TEST(AriadneGrants, AMountHoldsTheProgramsItAsksForAndIsGranted) {
+  GrantBuilder b;
+  const std::vector<std::string> lines{"git", "convert {path} -resize {int}x{int} {path}"};
+  b.add("proc.run", &lines);
+  const GrantSet granted = b.take();
+  const MountGrants m = hold_grants(
+      granted, asks({{"proc.run", false, {}, {"git status --short", "convert", "rm *"}}}));
+  EXPECT_TRUE(m.holds("proc.run"));
+  EXPECT_FALSE(m.every_program);
+  EXPECT_EQ(m.proc_programs,
+            (std::vector<std::string>{"git status --short",
+                                      "convert {path} -resize {int}x{int} {path}"}));
+  EXPECT_EQ(m.refused, (std::vector<std::string>{"proc.run rm *"}));
+
+  const MountGrants optional = hold_grants(granted, asks({{"proc.run", true, {}, {"rm *"}}}));
+  EXPECT_FALSE(optional.holds("proc.run"));
+  EXPECT_TRUE(optional.refused.empty()) << "optional: left out, not refused";
+
+  const MountGrants bare_ask = hold_grants(granted, asks({{"proc.run"}}));
+  EXPECT_TRUE(bare_ask.holds("proc.run"));
+  EXPECT_EQ(bare_ask.proc_programs, lines) << "a bare ask: what its grant lists";
+  GrantBuilder all;
+  all.add("proc.run");
+  const MountGrants every = hold_grants(all.take(), asks({{"proc.run"}}));
+  EXPECT_TRUE(every.every_program) << "a bare ask of a bare grant: whatever its parent may run";
+  EXPECT_TRUE(every.proc_programs.empty());
+
+  const MountGrants none = hold_grants(GrantSet{}, asks({{"proc.run", false, {}, {"git"}}}));
+  EXPECT_FALSE(none.holds("proc.run"));
+  EXPECT_EQ(none.refused, (std::vector<std::string>{"proc.run git"}));
+  EXPECT_EQ(hold_grants(GrantSet{}, asks({{"proc.run"}})).refused,
+            (std::vector<std::string>{"proc.run"}));
+  EXPECT_FALSE(hold_grants(granted, asks({})).holds("proc.run")) << "not asked for, not held";
+
+  const MountGrants back = withdraw_tokens(m, {"proc.run"});
+  EXPECT_FALSE(back.holds("proc.run"));
+  EXPECT_TRUE(back.proc_programs.empty()) << "its programs go with it";
+}
+
+TEST(AriadneGrants, AProcRunGrantNeverWidensDownTheTree) {
+  GrantBuilder ob;
+  const std::vector<std::string> outer_lines{"git log -n {int}"};
+  ob.add("proc.run", &outer_lines);
+  const MountGrants outer = hold_grants(ob.take(), asks({{"proc.run"}}));
+  ASSERT_EQ(outer.proc_programs, outer_lines);
+
+  GrantBuilder bare;
+  bare.add("proc.run");
+  const GrantSet b1 = bound_grants(bare.take(), &outer);
+  EXPECT_FALSE(b1.every_program);
+  EXPECT_EQ(b1.programs, outer_lines) << "a bare grant passes on what the outer holds";
+  GrantBuilder wide;
+  const std::vector<std::string> wider{"git", "make"};
+  wide.add("proc.run", &wider);
+  const GrantSet b2 = bound_grants(wide.take(), &outer);
+  EXPECT_EQ(b2.programs, outer_lines) << "git narrowed to the outer's git line; make dropped";
+
+  const MountGrants plain = hold_grants(GrantSet{}, asks({}));
+  EXPECT_FALSE(bound_grants(wide.take(), &plain).has("proc.run")) << "it holds none to pass on";
+
+  GrantBuilder ab;
+  ab.add("proc.run");
+  const MountGrants all = hold_grants(ab.take(), asks({{"proc.run"}}));
+  EXPECT_EQ(bound_grants(wide.take(), &all).programs, wider) << "an outer that may run them all";
+  EXPECT_TRUE(bound_grants(bare.take(), &all).every_program);
+  EXPECT_EQ(bound_grants(wide.take(), nullptr).programs, wider) << "the outermost document";
+}
+
 TEST(AriadneGrants, PolicyOriginsAndSignalNames) {
   // As the network policy reads an origin (cvc::net::parse_origin_spec), which SH11's net host
   // reads net_origins with: one it would refuse is refused at grant time, with its reason.
@@ -348,6 +498,55 @@ TEST(AriadneGrants, PolicyOriginsAndSignalNames) {
 }
 
 // ── the loader: a load:'s grants:, deny:, argv: and its fragment's input ────────────────────────
+
+// requires: {name: proc.run, programs: [...]} asks for programs, and grants: {proc.run: [...]}
+// grants them (docs/roadmap/ARIADNE_STDIO.md 5.10); programs: on another name is warned of.
+TEST(AriadneGrantsLoader, AProcRunAskAndItsGrant) {
+  const TempPath dir("ariadne_grants_loader_proc");
+  write_doc(dir, "tool.ari", R"(meta: { name: Tool, min_libcvc: "0.0.0" }
+requires:
+  - {name: proc.run, programs: ["git status --short", convert]}
+  - {name: delegate.keys, optional: true, programs: [git]}
+root:
+  - text: tool
+)");
+  const fs::path doc = write_doc(dir, "doc.ari", R"(meta: { name: Doc, min_libcvc: "0.0.0" }
+root:
+  - load: tool.ari
+    as: tool
+    grants: [{proc.run: [git, "convert {path} -resize {int}x{int} {path}"]}]
+  - load: tool.ari
+    as: ungranted
+    grants: []
+)");
+  cvc::app app;
+  const LoadResult r = load_file(app, doc.string());
+  ASSERT_TRUE(r.ok) << r.error;
+  std::map<std::string, const Widget *> mounts;
+  for (const Widget &w : r.root.children)
+    if (!w.scope.empty())
+      mounts[w.scope] = &w;
+  ASSERT_TRUE(mounts.count("includes.tool"));
+  const Widget &tool = *mounts.at("includes.tool");
+  ASSERT_TRUE(tool.grants);
+  EXPECT_TRUE(tool.grants->holds("proc.run"));
+  EXPECT_EQ(tool.grants->proc_programs,
+            (std::vector<std::string>{"git status --short",
+                                      "convert {path} -resize {int}x{int} {path}"}));
+  const auto warned = [&](const std::string &needle) {
+    return std::any_of(r.warnings.begin(), r.warnings.end(),
+                       [&](const std::string &w) { return w.find(needle) != std::string::npos; });
+  };
+  EXPECT_TRUE(warned("'delegate.keys' takes no programs:"));
+  ASSERT_TRUE(mounts.count("includes.ungranted"));
+  const Widget &ungranted = *mounts.at("includes.ungranted");
+  ASSERT_TRUE(ungranted.grants);
+  EXPECT_FALSE(ungranted.grants->holds("proc.run"));
+  EXPECT_EQ(ungranted.grants->refused,
+            (std::vector<std::string>{"proc.run git status --short", "proc.run convert"}))
+      << "required, and not granted: the Runtime refuses the mount, naming them";
+  fs::remove_all(dir);
+}
 
 TEST(AriadneGrantsLoader, ALoadsGrantsAreWhatItsFragmentHolds) {
   const TempPath dir("ariadne_grants_loader");
@@ -805,7 +1004,8 @@ TEST(AriadneGrantsRuntime, AKeyReachesOnlyTheFocusedGrantedApplication) {
 }
 
 // The focus follows the window that has it, when the backend says which (ImGui does): an
-// application's window, or the shell's own and none, which take it off every application.
+// application's window, or the shell's own window or a press on the main view, which take it off
+// every application.
 TEST(AriadneGrantsRuntime, TheFocusFollowsTheFocusedWindow) {
   ShellFixture s("ariadne_grants_window_focus", R"(meta: { name: Shell, min_libcvc: "0.0.0" }
 windows:
@@ -820,16 +1020,13 @@ root:
   Runtime &rt = s.rt();
   s.be.reports = true;
   ASSERT_TRUE(pump_until(rt, [&] { return s.all_open(); }));
-  // Both applications' windows are titled Taker: the backend tells them apart by the order the
-  // walk draws them, a's first. Focus a's by giving it a title of its own for one frame at a time
-  // is not possible here, so focus the shell's window, then an application's, by title.
   s.be.focused = "Shell window";
   pump(rt, 2);
   EXPECT_EQ(peek(s.app, "ui.shell.ariadne.focus"), "");
-  s.be.focused = "Taker";
+  s.be.focused = "taker@ui.shell.includes.a"; // both are titled Taker: a's by its backend id
   pump(rt, 2);
   const std::string focus = peek(s.app, "ui.shell.ariadne.focus");
-  EXPECT_TRUE(focus == "includes.a" || focus == "includes.b") << focus;
+  EXPECT_EQ(focus, "includes.a");
   key(rt, "W");
   const std::string as = focus.substr(focus.rfind('.') + 1);
   ASSERT_TRUE(pump_until(rt, [&] { return s.keys(as) == "W"; })) << focus;
@@ -838,7 +1035,10 @@ root:
   ASSERT_EQ(run(rt, "(app-focus \"" + other + "\")"), "");
   key(rt, "E");
   ASSERT_TRUE(pump_until(rt, [&] { return s.keys(other) == "E"; }));
-  s.be.focused.clear(); // the focus left every window: the main view has it
+  s.be.focused.clear(); // a press on the main view: it has the focus
+  InputEvent press;
+  press.kind = InputEvent::Kind::MouseButtonDown;
+  rt.post_input(press);
   pump(rt, 2);
   EXPECT_EQ(peek(s.app, "ui.shell.ariadne.focus"), "");
   key(rt, "R");
@@ -947,6 +1147,59 @@ root:
   // Another argv is another run: closed, opened again, its init: run again.
   put(app, "ui.shell.apps.d.argv", "--greeting bonjour");
   ASSERT_TRUE(pump_until(rt, [&] { return peek(app, "ui.shell.includes.d.said") == "bonjour"; }));
+  fs::remove_all(dir);
+}
+
+// ARIADNE.md §5.7, §5.24 an optional requires: entry the host lacks, the mounted document's or
+// one of its modules', is a note: kept in mounts() (ari test --mounted reports it), not posted to
+// the feed, which a document listing many (nicotina's e2ee-* verbs on a page with no key store)
+// would fill each time it opens. Its load's other warnings are posted as before.
+TEST(AriadneGrantsRuntime, AnAbsentOptionalEntryIsANoteNotANotification) {
+  const TempPath dir("ariadne_grants_optional_note");
+  write_doc(dir, "part.ari", R"(meta: { name: Part, min_libcvc: "0.0.0" }
+requires:
+  - {name: no-such-part-verb, optional: true}
+root:
+  - text: part
+)");
+  const fs::path copes = write_doc(dir, "copes.ari", R"(meta: { name: Copes, min_libcvc: "0.0.0" }
+requires:
+  - {name: no-such-verb, optional: true}
+init: (state-set "ran" (if (has? "no-such-verb") "with" "without"))
+root:
+  - load: part.ari
+    as: part
+    grants: [delegate.kees]
+)");
+  const fs::path shell = write_doc(dir, "shell.ari", R"(meta: { name: Shell, min_libcvc: "0.0.0" }
+root:
+  - mounts: apps
+)");
+  cvc::app app;
+  AppRuntime art(app, "ui.shell");
+  FocusBackend be;
+  art.set_backend(be);
+  art.load(shell.string());
+  Runtime &rt = art.runtime();
+  put(app, "ui.shell.apps.c.uri", copes.generic_string());
+  ASSERT_TRUE(pump_until(rt, [&] { return peek(app, "ui.shell.includes.c.ran") == "without"; }))
+      << peek(app, "ui.shell.apps.c.error");
+  const std::vector<Runtime::MountState> all = rt.mounts();
+  const Runtime::MountState *m = mount_named(all, "c");
+  ASSERT_NE(m, nullptr);
+  std::string warned;
+  int notes = 0;
+  for (const std::string &w : m->warnings) {
+    warned += w + "\n";
+    notes += is_optional_requirement_warning(w) ? 1 : 0;
+  }
+  EXPECT_EQ(notes, 2) << warned;
+  EXPECT_NE(warned.find("optional requirement no-such-verb "), std::string::npos) << warned;
+  EXPECT_NE(warned.find("optional requirement no-such-part-verb (module "), std::string::npos)
+      << warned;
+  EXPECT_FALSE(posted(app, "optional requirement")) << "a note, not a notification";
+  EXPECT_FALSE(posted(app, "is not available on this host"));
+  EXPECT_TRUE(posted(app, "'delegate.kees' is not a grant token")) << "a fault is posted";
   fs::remove_all(dir);
 }
 
@@ -1161,21 +1414,21 @@ TEST(AriadneGrantsRuntime, ADocumentsTestsPassAloneAndMounted) {
   const fs::path doc = here.parent_path().parent_path() / "ari" / "tests" / "grants_component.ari";
   ASSERT_TRUE(fs::exists(doc)) << doc.string();
   const auto run_all =
-      [](Runtime &rt, const std::vector<std::pair<std::string, std::string>> &tests,
+      [](Runtime &rt, const std::vector<TestSpec> &tests,
          const std::function<void(const std::string &, std::function<void(const std::string &)>)>
              &start) {
         std::vector<std::string> failures;
-        for (const auto &[name, program] : tests) {
+        for (const TestSpec &t : tests) {
           bool ended = false;
           std::string how;
-          start(program, [&](const std::string &h) {
+          start(t.program, [&](const std::string &h) {
             how = h;
             ended = true;
           });
           if (!pump_until(rt, [&] { return ended; }))
-            failures.push_back(name + ": did not end");
+            failures.push_back(t.name + ": did not end");
           else if (!how.empty())
-            failures.push_back(name + ": " + how);
+            failures.push_back(t.name + ": " + how);
         }
         return failures;
       };
@@ -1253,4 +1506,422 @@ TEST(AriadneGrantsRuntime, TwoAppsKeepTheirOwnFocusAndInput) {
   ASSERT_TRUE(pump_until(one.rt(), [&] { return one.signals("a") == "SIGTERM;"; }));
   pump(two.rt(), 5);
   EXPECT_EQ(two.signals("a") + two.signals("b"), "") << "the other app's applications";
+}
+
+// ---- ARIADNE_SHELL_SH20.md: the focus follows the front -----------------------------------------
+
+namespace {
+// Run `program` in application `as`'s own scope, to its end: "" when it finished.
+std::string run_in(Runtime &rt, const std::string &as, const std::string &program) {
+  bool ended = false;
+  std::string how = "did not end";
+  LaneProcess p;
+  p.program = program;
+  p.name = "sh20";
+  p.scope = "ui.shell.includes." + as;
+  p.done = [&](const std::string &h) {
+    how = h;
+    ended = true;
+  };
+  rt.start_process(std::move(p));
+  pump_until(rt, [&] { return ended; });
+  return how;
+}
+
+bool drew_window(const FocusBackend &be, const std::string &title) {
+  return std::find(be.windows.begin(), be.windows.end(), title) != be.windows.end();
+}
+
+// An application with a modal: window of its own, open as it opens, that takes keys.
+const char *const kModalTaker = R"(meta: { name: Modal, min_libcvc: "0.0.0" }
+requires: [delegate.keys, delegate.signals]
+on_key: |
+  (if (= (get-attr event "kind") "key_down")
+      (state-set "typed" (str-concat (if (is-null (state-get "typed")) "" (state-get "typed"))
+                                    (get-attr event "key")))
+      #f)
+windows:
+  - window: Ask
+    id: ask
+    modal: true
+    children:
+      - text: Sure?
+)";
+
+// A shell and an application whose on_key: record every key event, "kind:key;".
+const char *const kSeeingShell = R"(meta: { name: Shell, min_libcvc: "0.0.0" }
+on_key: |
+  (state-set "seen" (str-concat (if (is-null (state-get "seen")) "" (state-get "seen"))
+                                (get-attr event "kind") ":" (get-attr event "key") ";"))
+root:
+  - mounts: apps
+    grants: [delegate.keys, delegate.signals]
+)";
+const char *const kSeeingApp = R"(meta: { name: Seeing, min_libcvc: "0.0.0" }
+requires: [delegate.keys]
+on_key: |
+  (state-set "seen" (str-concat (if (is-null (state-get "seen")) "" (state-get "seen"))
+                                (get-attr event "kind") ":" (get-attr event "key") ";"))
+windows:
+  - window: Seeing
+    id: seeing
+    children:
+      - text: seeing
+)";
+} // namespace
+
+// F3 a menu (the host's UI) taking the backend focus moves none: the focused window is still
+// drawn, so its application keeps the focus; a key the host's UI took reaches it only while one of
+// its windows has the backend focus.
+TEST(AriadneGrantsRuntime, AMenuTakesNoFocus) {
+  ShellFixture s("ariadne_grants_sh20_menu");
+  Runtime &rt = s.rt();
+  s.be.reports = true;
+  ASSERT_TRUE(pump_until(rt, [&] { return s.all_open(); }));
+  s.be.focused = "taker@ui.shell.includes.a";
+  pump(rt, 2);
+  ASSERT_EQ(peek(s.app, "ui.shell.ariadne.focus"), "includes.a");
+  s.be.focused.clear(); // a menu has the backend focus: no window reports it, with no press
+  pump(rt, 2);
+  EXPECT_EQ(peek(s.app, "ui.shell.ariadne.focus"), "includes.a");
+  key(rt, "K");
+  ASSERT_TRUE(pump_until(rt, [&] { return s.keys("a") == "K"; })) << s.keys("a");
+  InputEvent ui;
+  ui.kind = InputEvent::Kind::KeyDown;
+  ui.key = "U";
+  ui.ui = true;
+  rt.post_input(ui);
+  ui.kind = InputEvent::Kind::KeyUp;
+  rt.post_input(ui);
+  pump(rt, 5);
+  EXPECT_EQ(s.keys("a"), "K") << "the host's UI took it, and no window of a's has the focus";
+}
+
+// F5 while a modal prompt shows no application gets a key or an interrupt; when it closes the
+// focus goes back.
+TEST(AriadneGrantsRuntime, NoKeyReachesAnApplicationWhileAModalPromptShows) {
+  ShellFixture s("ariadne_grants_sh20_modal_keys");
+  Runtime &rt = s.rt();
+  ASSERT_TRUE(pump_until(rt, [&] { return s.all_open(); }));
+  ASSERT_EQ(run(rt, R"((app-focus "a"))"), "");
+  pump(rt);
+  ASSERT_EQ(peek(s.app, "ui.shell.ariadne.focus"), "includes.a");
+  rt.run_program(R"((state-set "answer" (message-box "Sure?")))", nullptr);
+  ASSERT_TRUE(pump_until(rt, [&] { return drew_window(s.be, "Message"); }));
+  EXPECT_EQ(peek(s.app, "ui.shell.ariadne.focus"), "") << "the prompt's: the document's";
+  key(rt, "W");
+  rt.post_signal("SIGINT", "test");
+  pump(rt, 5);
+  EXPECT_EQ(s.keys("a"), "");
+  s.be.press = "OK";
+  ASSERT_TRUE(pump_until(rt, [&] { return peek(s.app, "ui.shell.answer") == "OK"; }));
+  ASSERT_TRUE(
+      pump_until(rt, [&] { return peek(s.app, "ui.shell.ariadne.focus") == "includes.a"; }));
+  key(rt, "E");
+  ASSERT_TRUE(pump_until(rt, [&] { return s.keys("a") == "E"; })) << s.keys("a");
+  EXPECT_EQ(s.signals("a"), "") << "no interrupt reached it";
+}
+
+// F5 the application whose own modal: window is the top prompt is focused and gets the keys, and
+// activating it focuses that window.
+TEST(AriadneGrantsRuntime, TheOwnerOfTheTopModalWindowGetsTheKeys) {
+  ShellFixture s("ariadne_grants_sh20_modal_owner");
+  Runtime &rt = s.rt();
+  put(s.app, "ui.shell.apps.m.uri", write_doc(s.dir, "modal.ari", kModalTaker).generic_string());
+  ASSERT_TRUE(pump_until(rt, [&] {
+    return s.all_open() && peek(s.app, "ui.shell.apps.m.status") == "open" &&
+           drew_window(s.be, "Ask");
+  }));
+  pump(rt);
+  EXPECT_EQ(peek(s.app, "ui.shell.ariadne.focus"), "includes.m");
+  key(rt, "K");
+  ASSERT_TRUE(pump_until(rt, [&] { return s.keys("m") == "K"; })) << s.keys("m");
+  s.be.log.clear();
+  ASSERT_EQ(run(rt, R"((app-focus "m"))"), "");
+  pump(rt);
+  EXPECT_TRUE(s.be.logged("focus:Ask"));
+}
+
+// F5 (app-focus) behind a modal prompt lifts its windows without the focus, and gives it the focus
+// when the prompt closes.
+TEST(AriadneGrantsRuntime, AppFocusBehindAModalPromptWaitsForIt) {
+  ShellFixture s("ariadne_grants_sh20_modal_app_focus");
+  Runtime &rt = s.rt();
+  ASSERT_TRUE(pump_until(rt, [&] { return s.all_open(); }));
+  rt.run_program(R"((state-set "answer" (message-box "Sure?")))", nullptr);
+  ASSERT_TRUE(pump_until(rt, [&] { return drew_window(s.be, "Message"); }));
+  s.be.log.clear();
+  ASSERT_EQ(run(rt, R"((app-focus "b"))"), "");
+  pump(rt);
+  EXPECT_TRUE(s.be.logged("lift:Taker"));
+  EXPECT_FALSE(s.be.logged("focus:Taker"));
+  EXPECT_EQ(peek(s.app, "ui.shell.ariadne.focus"), "");
+  s.be.press = "OK";
+  ASSERT_TRUE(pump_until(rt, [&] { return peek(s.app, "ui.shell.answer") == "OK"; }));
+  ASSERT_TRUE(pump_until(rt, [&] { return peek(s.app, "ui.shell.ariadne.focus") == "includes.b"; }))
+      << peek(s.app, "ui.shell.ariadne.focus");
+}
+
+// F4c the focused application quits from its own program, no other window open: the focus is the
+// document's, never a quit application's.
+TEST(AriadneGrantsRuntime, AQuitApplicationIsNotFocused) {
+  ShellFixture s("ariadne_grants_sh20_quit");
+  Runtime &rt = s.rt();
+  ASSERT_TRUE(pump_until(rt, [&] { return s.all_open(); }));
+  put(s.app, "ui.shell.includes.b.tree.taker.open", "0");
+  ASSERT_EQ(run(rt, R"((app-focus "a"))"), "");
+  pump(rt);
+  ASSERT_EQ(peek(s.app, "ui.shell.ariadne.focus"), "includes.a");
+  // Its program's (quit), as the host's quit verb passes it on (app_runtime.cpp): this fixture
+  // sets no quit verb, so it is called here.
+  ASSERT_TRUE(rt.quit_mounted("ui.shell.includes.a"));
+  pump(rt, 6);
+  EXPECT_EQ(peek(s.app, "ui.shell.ariadne.focus"), "");
+  EXPECT_EQ(peek(s.app, "ui.shell.ariadne.apps.a.running"), "0");
+}
+
+// F6 the host's window losing the system's focus lets every held key go: the document's on_key:
+// and the application its press went to see the release.
+TEST(AriadneGrantsRuntime, FocusLostReleasesHeldKeys) {
+  ShellFixture s("ariadne_grants_sh20_focus_lost", kSeeingShell);
+  Runtime &rt = s.rt();
+  put(s.app, "ui.shell.apps.d.uri", write_doc(s.dir, "seeing.ari", kSeeingApp).generic_string());
+  ASSERT_TRUE(pump_until(rt, [&] { return peek(s.app, "ui.shell.apps.d.status") == "open"; }));
+  ASSERT_EQ(run(rt, R"((app-focus "d"))"), "");
+  pump(rt);
+  InputEvent down;
+  down.kind = InputEvent::Kind::KeyDown;
+  down.key = "W";
+  rt.post_input(down);
+  ASSERT_TRUE(pump_until(rt,
+                         [&] {
+                           return peek(s.app, "ui.shell.includes.d.seen") == "key_down:W;" &&
+                                  peek(s.app, "ui.shell.seen") == "key_down:W;";
+                         }))
+      << peek(s.app, "ui.shell.includes.d.seen") << " / " << peek(s.app, "ui.shell.seen");
+  rt.post_focus_lost();
+  ASSERT_TRUE(pump_until(rt,
+                         [&] {
+                           return peek(s.app, "ui.shell.includes.d.seen") ==
+                                      "key_down:W;key_up:W;" &&
+                                  peek(s.app, "ui.shell.seen") == "key_down:W;key_up:W;";
+                         }))
+      << peek(s.app, "ui.shell.includes.d.seen") << " / " << peek(s.app, "ui.shell.seen");
+}
+
+namespace {
+// An application that ticks and takes keys, with a window of its own.
+const char *const kTicker = R"(meta: { name: Ticker, min_libcvc: "0.0.0" }
+requires: [delegate.keys]
+on_key: (state-set "last" (get-attr event "key"))
+on_tick: (state-set "ticks" (+ 1 (if (is-null (state-get "ticks")) 0 (state-get "ticks"))))
+windows:
+  - window: Ticker
+    id: ticker
+    children:
+      - text: ticking
+)";
+} // namespace
+
+// F7 (13.6) a mount's ariadne.input.keys is the keys held while it takes keys now: the focused
+// application's; one the focus moves to gets them at once, the one it left [] once; a modal prompt
+// takes them from every application.
+TEST(AriadneGrantsRuntime, AMountSeesHeldKeysOnlyWithTheFocus) {
+  ShellFixture s("ariadne_grants_sh20_mount_keys");
+  Runtime &rt = s.rt();
+  const std::string ticker = write_doc(s.dir, "ticker.ari", kTicker).generic_string();
+  put(s.app, "ui.shell.apps.t1.uri", ticker);
+  put(s.app, "ui.shell.apps.t2.uri", ticker);
+  const auto keys = [&](const std::string &as) {
+    return peek(s.app, "ui.shell.includes." + as + ".ariadne.input.keys");
+  };
+  ASSERT_TRUE(pump_until(rt, [&] {
+    return !peek(s.app, "ui.shell.includes.t1.ticks").empty() &&
+           !peek(s.app, "ui.shell.includes.t2.ticks").empty();
+  }));
+  ASSERT_EQ(run(rt, R"((app-focus "t1"))"), "");
+  pump(rt);
+  ASSERT_EQ(peek(s.app, "ui.shell.ariadne.focus"), "includes.t1");
+  InputEvent left;
+  left.kind = InputEvent::Kind::KeyDown;
+  left.key = "Left";
+  rt.post_input(left);
+  pump(rt, 2);
+  EXPECT_EQ(keys("t1"), R"(["Left"])");
+  EXPECT_EQ(keys("t2"), "") << "never written";
+  ASSERT_EQ(run(rt, R"((app-focus "t2"))"), "");
+  pump(rt, 2);
+  EXPECT_EQ(keys("t2"), R"(["Left"])") << "at once, Left still held";
+  EXPECT_EQ(keys("t1"), "[]");
+  rt.run_program(R"((state-set "answer" (message-box "Sure?")))", nullptr);
+  ASSERT_TRUE(pump_until(rt, [&] { return drew_window(s.be, "Message"); }));
+  pump(rt, 2);
+  EXPECT_EQ(keys("t2"), "[]") << "the prompt takes them";
+  EXPECT_EQ(keys("t1"), "[]");
+}
+
+// CV10 5.4 a gamepad's readings reach the one scope that has the focus: the document itself while
+// no application has it, else the focused application if it holds delegate.keys. The one that loses
+// it gets {} once, and a modal prompt takes them from every application.
+TEST(AriadneGrantsRuntime, OnlyTheFocusedScopeSeesTheGamepad) {
+  ShellFixture s("ariadne_grants_bk2_pad");
+  Runtime &rt = s.rt();
+  const std::string ticker = write_doc(s.dir, "ticker.ari", kTicker).generic_string();
+  std::string keyless = kTicker;
+  keyless.erase(keyless.find("requires:"), keyless.find("on_tick:") - keyless.find("requires:"));
+  put(s.app, "ui.shell.apps.t1.uri", ticker);
+  put(s.app, "ui.shell.apps.t2.uri", ticker);
+  put(s.app, "ui.shell.apps.t3.uri", write_doc(s.dir, "keyless.ari", keyless).generic_string());
+  const auto pad = [&](const std::string &as) {
+    const std::string at = as.empty() ? "ui.shell" : "ui.shell.includes." + as;
+    const std::string first = peek(s.app, at + ".ariadne.input.pad");
+    EXPECT_EQ(first, peek(s.app, at + ".ariadne.input.pads.0")) << as;
+    return first;
+  };
+  ASSERT_TRUE(pump_until(rt, [&] {
+    return !peek(s.app, "ui.shell.includes.t1.ticks").empty() &&
+           !peek(s.app, "ui.shell.includes.t2.ticks").empty() &&
+           !peek(s.app, "ui.shell.includes.t3.ticks").empty();
+  }));
+  const std::string held = R"({"LeftX":-1})";
+  ASSERT_EQ(run(rt, R"((app-focus "t1"))"), "");
+  pump(rt);
+  ASSERT_EQ(peek(s.app, "ui.shell.ariadne.focus"), "includes.t1");
+  rt.post_pad(0, {{"LeftX", -1.0}});
+  pump(rt, 2);
+  EXPECT_EQ(pad("t1"), held);
+  EXPECT_EQ(pad("t2"), "") << "never written";
+  EXPECT_EQ(pad(""), "") << "the document gets none while an application has the focus";
+  int cleared = 0;
+  const auto watch = cvc::state::instance(s.app)("ui.shell.includes.t1.ariadne.input.pad")
+                         .valueChanged.connect([&] { ++cleared; });
+  ASSERT_EQ(run(rt, R"((app-focus "t2"))"), "");
+  pump(rt, 4);
+  EXPECT_EQ(pad("t2"), held) << "at once, the stick still held";
+  EXPECT_EQ(pad("t1"), "{}");
+  EXPECT_EQ(cleared, 1) << "{} once";
+  watch.disconnect();
+  // A modal prompt: from every application, and back when it is answered.
+  rt.run_program(R"((state-set "answer" (message-box "Sure?")))", nullptr);
+  ASSERT_TRUE(pump_until(rt, [&] { return drew_window(s.be, "Message"); }));
+  pump(rt, 2);
+  EXPECT_EQ(pad("t2"), "{}") << "the prompt takes them";
+  EXPECT_EQ(pad("t1"), "{}");
+  EXPECT_EQ(pad(""), held) << "the prompt is the document's own (SH20 F5)";
+  s.be.press = "OK";
+  ASSERT_TRUE(pump_until(rt, [&] { return peek(s.app, "ui.shell.answer") == "OK"; }));
+  ASSERT_TRUE(pump_until(rt, [&] { return pad("t2") == held; })) << pad("t2");
+  // An application that does not hold delegate.keys has the focus: nobody gets them.
+  ASSERT_EQ(run(rt, R"((app-focus "t3"))"), "");
+  pump(rt, 2);
+  ASSERT_EQ(peek(s.app, "ui.shell.ariadne.focus"), "includes.t3");
+  EXPECT_EQ(pad("t2"), "{}");
+  EXPECT_EQ(pad("t3"), "");
+  EXPECT_EQ(pad(""), "{}") << "since the prompt went";
+  // The focused application quits while the stick is held: whoever has the focus next gets them.
+  ASSERT_EQ(run(rt, R"((app-focus "t2"))"), "");
+  pump(rt, 2);
+  EXPECT_EQ(pad("t2"), held);
+  ASSERT_TRUE(rt.quit_mounted("ui.shell.includes.t2"));
+  pump(rt, 6);
+  const std::string next = peek(s.app, "ui.shell.ariadne.focus");
+  EXPECT_NE(next, "includes.t2");
+  EXPECT_EQ(pad("t2"), "{}") << "a quit application's state keeps no reading for its next run";
+  for (const std::string as : {"t1", "t3", ""})
+    EXPECT_EQ(pad(as) == held, as != "t3" && next == (as.empty() ? "" : "includes." + as))
+        << as << ", focus " << next;
+}
+
+// The host's window losing the focus in the middle of a drag takes nothing from the application the
+// button went down over: its release still goes there (spec 8.3, on_pointer:).
+TEST(AriadneGrantsRuntime, ADragOutlivesTheHostWindowsFocus) {
+  std::string shell = kShell;
+  shell.replace(shell.find("delegate.keys"), 13, "delegate.pointer");
+  ShellFixture s("ariadne_grants_bk2_drag", shell);
+  Runtime &rt = s.rt();
+  const fs::path drag = write_doc(s.dir, "drag.ari", R"(meta: { name: Drag, min_libcvc: "0.0.0" }
+requires: [delegate.pointer]
+on_pointer: (state-set "saw" (str-concat (if (is-null (state-get "saw")) "" (state-get "saw"))
+                                         (get-attr event "kind") ";"))
+windows:
+  - window: Drag
+    id: drag
+    children:
+      - text: dragging
+)");
+  put(s.app, "ui.shell.apps.d.uri", drag.generic_string());
+  ASSERT_TRUE(pump_until(rt, [&] { return peek(s.app, "ui.shell.apps.d.status") == "open"; }))
+      << peek(s.app, "ui.shell.apps.d.error");
+  const auto button = [&](InputEvent::Kind kind) {
+    InputEvent ev;
+    ev.kind = kind;
+    ev.button = 1;
+    rt.post_input(ev);
+    pump(rt, 3);
+  };
+  s.be.hovered = "Drag";
+  pump(rt, 2);
+  button(InputEvent::Kind::MouseButtonDown);
+  ASSERT_EQ(peek(s.app, "ui.shell.includes.d.saw"), "mouse_button_down;");
+  rt.post_focus_lost();
+  s.be.hovered.clear(); // released over the main view, with nothing in front
+  pump(rt, 2);
+  button(InputEvent::Kind::MouseButtonUp);
+  EXPECT_EQ(peek(s.app, "ui.shell.includes.d.saw"), "mouse_button_down;mouse_button_up;");
+  button(InputEvent::Kind::MouseButtonDown); // a new press there is not its own
+  EXPECT_EQ(peek(s.app, "ui.shell.includes.d.saw"), "mouse_button_down;mouse_button_up;");
+}
+
+// The document itself gets a gamepad's readings while no application has the focus, and {} once as
+// one takes it, whether or not that one reads them.
+TEST(AriadneGrantsRuntime, TheDocumentSeesTheGamepadWithTheFocus) {
+  ShellFixture s("ariadne_grants_bk2_pad_doc");
+  Runtime &rt = s.rt();
+  ASSERT_TRUE(pump_until(rt, [&] { return s.all_open(); }));
+  ASSERT_EQ(peek(s.app, "ui.shell.ariadne.focus"), "");
+  ASSERT_EQ(peek(s.app, "ui.shell.ariadne.focused"), "1");
+  rt.post_pad(0, {{"A", 1.0}});
+  pump(rt, 2);
+  EXPECT_EQ(peek(s.app, "ui.shell.ariadne.input.pad"), R"({"A":1})");
+  ASSERT_EQ(run(rt, R"((app-focus "a"))"), "");
+  pump(rt, 2);
+  ASSERT_EQ(peek(s.app, "ui.shell.ariadne.focus"), "includes.a");
+  EXPECT_EQ(peek(s.app, "ui.shell.ariadne.input.pad"), "{}");
+  EXPECT_EQ(peek(s.app, "ui.shell.includes.a.ariadne.input.pad"), "") << "it has no on_tick:";
+}
+
+// SH20's focus state is each runtime's: two shells on two threads, each focusing its own
+// application (in both orders), never see the other's.
+TEST(AriadneGrantsRuntime, TwoAppsKeepTheirOwnFocus) {
+  for (const bool a_first : {true, false}) {
+    const auto run_one = [](const std::string &name, const std::string &as, std::string *focus,
+                            std::string *other) {
+      ShellFixture s(name);
+      Runtime &rt = s.rt();
+      if (!pump_until(rt, [&] { return s.all_open(); }))
+        return;
+      run(rt, "(app-focus \"" + as + "\")");
+      pump(rt);
+      key(rt, "K");
+      pump_until(rt, [&] { return !s.keys(as).empty(); });
+      *focus = peek(s.app, "ui.shell.ariadne.focus") + "/" + s.keys(as);
+      *other = s.keys(as == "a" ? "b" : "a");
+    };
+    std::string fa, oa, fb, ob;
+    const std::string tag = a_first ? "1" : "2";
+    std::thread first, second;
+    if (a_first) {
+      first = std::thread(run_one, "ariadne_grants_sh20_two_a" + tag, "a", &fa, &oa);
+      second = std::thread(run_one, "ariadne_grants_sh20_two_b" + tag, "b", &fb, &ob);
+    } else {
+      first = std::thread(run_one, "ariadne_grants_sh20_two_b" + tag, "b", &fb, &ob);
+      second = std::thread(run_one, "ariadne_grants_sh20_two_a" + tag, "a", &fa, &oa);
+    }
+    first.join();
+    second.join();
+    EXPECT_EQ(fa, "includes.a/K") << a_first;
+    EXPECT_EQ(fb, "includes.b/K") << a_first;
+    EXPECT_EQ(oa, "") << a_first;
+    EXPECT_EQ(ob, "") << a_first;
+  }
 }

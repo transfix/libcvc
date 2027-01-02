@@ -514,25 +514,31 @@ SceneSourceDecoded SandboxDecodeRoute::scene_source(cvc::app &app, const SceneSo
     return out;
   }
   // The one output each kind's decoder writes its object at, and its type. SH17d-6c a molecule's
-  // surface comes back as a mesh does; SH17d-6d a DEM's samples as a volume, a model as one.
+  // surface comes back as a mesh does; SH17d-6d a DEM's samples as a volume, a model as one;
+  // contour_lab's contours as a contour stack.
   struct Kind {
     const char *as, *at, *type;
   };
-  static constexpr Kind kKinds[] = {{"mesh", "geometry", "cvc::geometry"},
-                                    {"molecule_surface", "geometry", "cvc::geometry"},
-                                    {"volume", "volume", "cvc::volume"},
-                                    {"dem", "volume", "cvc::volume"},
-                                    {"model", "model", "cvc::model"}};
+  static constexpr Kind kKinds[] = {
+      {"mesh", "geometry", "cvc::geometry"}, {"molecule_surface", "geometry", "cvc::geometry"},
+      {"volume", "volume", "cvc::volume"},   {"dem", "volume", "cvc::volume"},
+      {"model", "model", "cvc::model"},      {"contour_stack", "contours", "cvc::contour_stack"}};
   const Kind *kind = nullptr;
   for (const Kind &k : kKinds)
     if (ask.as == k.as)
       kind = &k;
   if (!kind)
     throw std::runtime_error("a scene source asked for as '" + ask.as +
-                             "' (a mesh, a volume, a picture, a molecule_surface, a model or a "
-                             "dem)");
+                             "' (a mesh, a volume, a picture, a molecule_surface, a model, a dem "
+                             "or a contour_stack)");
   if (!ask.bytes)
     throw std::runtime_error("no bytes to decode");
+  std::vector<cvc::archive::file> files{cvc::archive::file{ask.name, ask.bytes}};
+  for (const auto &[name, bytes] : ask.beside) {
+    if (!bytes)
+      throw std::runtime_error("no bytes to decode of " + name);
+    files.push_back(cvc::archive::file{name, bytes});
+  }
   if (ask.params.size() > kSandboxDecodeParams)
     throw std::runtime_error("params of " + std::to_string(ask.params.size()) +
                              " bytes, past the " + std::to_string(kSandboxDecodeParams) +
@@ -542,8 +548,8 @@ SceneSourceDecoded SandboxDecodeRoute::scene_source(cvc::app &app, const SceneSo
   spec.uri = ask.uri;
   spec.sandbox = ask.sandbox; // a sandboxed document's model is a stranger's there too
   spec.params = ask.params;
-  const std::shared_ptr<Decoded> d =
-      pull_decode(m_, room(), spec, {cvc::archive::file{ask.name, ask.bytes}});
+  const std::shared_ptr<Decoded> d = pull_decode(m_, room(), spec, files);
+  files.clear();
   const std::string at = kind->at, type = kind->type;
   const auto o = std::find_if(d->outputs.begin(), d->outputs.end(),
                               [&at](const Output &x) { return x.path == at && x.buffer >= 0; });
@@ -562,6 +568,8 @@ SceneSourceDecoded SandboxDecodeRoute::scene_source(cvc::app &app, const SceneSo
     out.mesh = boost::any_cast<std::shared_ptr<const cvc::geometry>>(held);
   else if (type == "cvc::volume")
     out.volume = boost::any_cast<std::shared_ptr<const cvc::volume>>(held);
+  else if (type == "cvc::contour_stack")
+    out.contours = boost::any_cast<std::shared_ptr<const cvc::contour_stack>>(held);
   else
     out.model = boost::any_cast<std::shared_ptr<const cvc::model>>(held);
   std::lock_guard<std::mutex> l(m_->mu);
@@ -1060,6 +1068,22 @@ SandboxReaders::SandboxReaders(Send send, SandboxBuffers::Fetch fetch)
     auto v = std::make_shared<const cvc::volume>(dem_from_bytes(d.app, f.path, *f.bytes));
     d.out("volume").value(std::to_string(v->XDim()) + "x" + std::to_string(v->YDim()));
     d.out("volume").data(boost::any(std::shared_ptr<const cvc::volume>(std::move(v))));
+  });
+  // contour_lab's contours, read here from the first file and the files beside it, with its read
+  // params. A format that does not read from memory is refused: no file is opened here.
+  register_data_decoder(m_->app, "contour_stack", [](DataDecode &d) {
+    if (d.files.empty())
+      throw std::runtime_error("contours are read from a file");
+    cvc::contour_files_in_memory files;
+    for (const cvc::archive::file &f : d.files) {
+      if (!f.bytes)
+        throw std::runtime_error("contours' file " + f.path + " has no bytes");
+      files[f.path] = *f.bytes;
+    }
+    auto s = std::make_shared<const cvc::contour_stack>(cvc::read_contours_from_memory(
+        d.app, files, d.files.front().path, contour_read_params_from_json(d.spec.params)));
+    d.out("contours").value(std::to_string(s->polygon_count()));
+    d.out("contours").data(boost::any(std::shared_ptr<const cvc::contour_stack>(std::move(s))));
   });
 }
 

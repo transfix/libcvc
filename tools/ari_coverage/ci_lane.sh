@@ -39,10 +39,14 @@ gated_percent() {
 }
 
 # text_report SUMMARY LCOV TITLE LOOSE: ari-coverage.txt on stdout. Each file's document % is the
-# summary's; its lines covered and lines are the lcov's LH and LF, which the same report wrote, so
-# LH/LF is that document % (a file where they disagree is a warning, and the summary's figure is
-# the one printed). The totals are the lcov's sums over the summary's gated areas, then over every
-# area, under the summary's own percentages.
+# summary's; its lines covered and lines are the lcov's, which the same report wrote, so they give
+# that document % (a file where they disagree is a warning, and the summary's figure is the one
+# printed). A file has a record per lcov test (TN:, ACV-8): what ran outside every test, which
+# lists every line, then each test's, which lists only the lines that test ran. So its lines are
+# read from the DA records and added up by line, as lcov adds a file's records up: a line is one
+# line however many records list it, and covered when any record counted it. Adding up the
+# records' LF and LH would count a line once per test that ran it. The totals are the lcov's sums
+# over the summary's gated areas, then over every area, under the summary's own percentages.
 text_report() {
   awk -F'|' -v title="$3" -v loose="$4" '
     function trim(s) { gsub(/^[ \t]+|[ \t]+$/, "", s); return s }
@@ -75,9 +79,17 @@ text_report() {
       if (trim($(acol + 1)) ~ /^not read/) { doc[f] = "not read"; unread[f] = 1; nunread++ }
       next
     }
-    part == 2 && /^SF:/ { cur = substr($0, 4); next }
-    part == 2 && /^LF:/ { lf[cur] += substr($0, 4); next }
-    part == 2 && /^LH:/ { lh[cur] += substr($0, 4); next }
+    part == 2 && /^SF:/ { cur = substr($0, 4); lf[cur] += 0; lh[cur] += 0; next }
+    part == 2 && /^DA:/ {
+      # DA:<line>,<count>[,<checksum>]: the line is counted once, and covered once any record
+      # counted it.
+      split(substr($0, 4), d, ",")
+      k = cur SUBSEP d[1]
+      if (!(k in da)) { da[k] = 0; lf[cur]++ }
+      if (da[k] == 0 && d[2] + 0 > 0) lh[cur]++
+      da[k] += d[2]
+      next
+    }
     END {
       wf = length("File"); wa = length("Area"); wl = length("Lines")
       for (i = 1; i <= n; i++) {

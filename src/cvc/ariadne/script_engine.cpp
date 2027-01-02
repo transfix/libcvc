@@ -14,7 +14,8 @@
 #include <cmath>
 #include <cstdlib>
 #include <cvc/ariadne/app_runtime.h>
-#include <cvc/ariadne/loader.h> // register_ari_block: an engine's language is a block key
+#include <cvc/ariadne/loader.h>    // register_ari_block: an engine's language is a block key
+#include <cvc/ariadne/proc_host.h> // is_proc_verb: an activation never runs programs
 #include <cvc/ariadne/script_engine.h>
 #include <cvc/core/app.h>
 #include <cvc/core/exec_pool.h> // in_pump_all: run() never re-enters a frame's pump
@@ -48,6 +49,22 @@ namespace se = cvc::state_exec;
 namespace {
 
 using steady = std::chrono::steady_clock;
+
+// Why an activation's call of a proc-* verb is refused, whatever its may_call (its imports:)
+// allows: an engine's code, a WASM guest above all, never runs programs (ARIADNE_STDIO.md 5.10).
+constexpr const char *kNoPrograms = "a guest never runs programs (ARIADNE_STDIO.md 5.10)";
+
+// What a guest may not call where its calls run in a program's own process (an exported call, a
+// read lane's call_now): a proc-* verb; any spawn verb (spawn_verbs(): spawn, spawn-opts, restore,
+// spawn-isolated and spawn-isolated-opts), whose child would get that process's verbs; and fork,
+// also one of spawn_verbs(), whose child would be a copy of that process, going on with the
+// program's own code and verbs. (A sliced call's call() of fork finds the call's data work in
+// flight and makes no child, but its call_now() runs fork inside that work, where the scheduler
+// doesn't see it.) An activation's own process (ScriptLane::start) is marked instead
+// (LaneProcess::no_programs), so its children have none.
+bool starts_programs(const std::string &name) {
+  return is_proc_verb(name) || cvc::state_exec::is_spawn_verb(name);
+}
 
 // ── settings ────────────────────────────────────────────────────────────────────────────────────
 
@@ -259,19 +276,19 @@ struct ActivationRunner {
       for (;;) {
         se::eval_deadline_check(ctx, name.c_str());
         open(s, slice_steps, &env, all, ctx);
-        a.step(s);
-        if (s.charged_ > 0)
+        const se::poll_result r = a.poll(s);
+        if (r.steps > 0)
           if (se::detail::data_step_scope *data = ctx ? ctx->data : nullptr)
-            data->stats().add_steps(se::step_kind::data, s.charged_);
+            data->stats().add_steps(se::step_kind::data, r.steps);
         close(s);
-        switch (s.next_) {
-        case ScriptSlice::Next::finish:
+        if (r.state == se::poll_state::done)
           return std::move(s.out_);
-        case ScriptSlice::Next::await:
+        switch (r.wait) {
+        case se::poll_wait::future:
           refuse(s, "RuntimeError",
                  name + ": a pure function can't wait (the read lane runs it to its end)");
           break;
-        case ScriptSlice::Next::call:
+        case se::poll_wait::call:
           // call_now runs in the slice's context, which close() let go of: open() it again.
           s.ctx_ = ctx;
           if (!s.call_now(s.function_, s.args_))
@@ -280,8 +297,7 @@ struct ActivationRunner {
                                  "state readers and the pure functions only)");
           s.ctx_ = nullptr;
           break;
-        case ScriptSlice::Next::yield: // no frame to give back: on at once
-        case ScriptSlice::Next::more:
+        default: // sliced, or waiting on a frame there is none to give back: on at once
           break;
         }
       }
@@ -308,8 +324,9 @@ struct ActivationRunner {
           proc->state.stats.add_steps(se::step_kind::data, s.charged_);
       close(s);
     };
+    se::poll_result r;
     try {
-      activation->step(s);
+      r = activation->poll(s);
     } catch (const std::exception &e) {
       settle();
       failure = se::exception_from(e);
@@ -319,17 +336,22 @@ struct ActivationRunner {
       throw;
     }
     settle();
-    switch (s.next_) {
-    case ScriptSlice::Next::finish:
+    if (r.state == se::poll_state::done) {
       finished = true;
       result = std::move(s.out_);
       return se::value_t(std::string("done"));
-    case ScriptSlice::Next::yield:
+    }
+    switch (r.wait) {
+    case se::poll_wait::frame:
       return se::value_t(std::string("yield"));
-    case ScriptSlice::Next::await:
+    case se::poll_wait::future:
       awaited = std::move(s.out_);
       return se::value_t(std::string("await"));
-    case ScriptSlice::Next::call: {
+    case se::poll_wait::call: {
+      if (is_proc_verb(s.function_)) {
+        refuse(s, "PermissionError", s.function_ + ": " + kNoPrograms);
+        return se::value_t(std::string("more"));
+      }
       if (may_call && !may_call(s.function_)) {
         refuse(s, "PermissionError",
                s.function_ + ": not among the functions this activation may call (its imports)");
@@ -344,7 +366,7 @@ struct ActivationRunner {
       arguments = se::make_list(std::move(s.args_));
       return se::value_t(std::string("call"));
     }
-    case ScriptSlice::Next::more:
+    default: // sliced: more to do
       break;
     }
     return se::value_t(std::string("more"));
@@ -462,8 +484,8 @@ void ScriptSlice::call(std::string function, std::vector<se::value_t> args) {
 }
 
 bool ScriptSlice::call_now(const std::string &function, std::span<const se::value_t> args) {
-  if (!env_ || (may_call_ && !(*may_call_)(function)))
-    return false;
+  if (!env_ || starts_programs(function) || (may_call_ && !(*may_call_)(function)))
+    return false; // a proc-* verb, spawn, fork: call() refuses it (kNoPrograms)
   const se::value_t *fn = env_->lookup(function);
   const se::native_fn *native = fn ? std::get_if<se::native_fn>(&fn->v) : nullptr;
   if (!native)
@@ -683,6 +705,7 @@ int ScriptLane::start(std::shared_ptr<ScriptActivation> activation, ActivationOp
 
   LaneProcess p;
   p.program = program(!lock.empty());
+  p.no_programs = true; // ARIADNE_STDIO.md 5.10: nor any child it spawns
   p.name = options.name.empty() ? language_ + "/activation" : std::move(options.name);
   p.lane = options.lane;
   p.scope = std::move(options.scope);
@@ -804,25 +827,31 @@ public:
           data->stats().add_steps(se::step_kind::data, s.charged_);
       ActivationRunner::close(s);
     };
+    se::poll_result r;
     try {
-      activation_->step(s);
+      r = activation_->poll(s);
     } catch (...) {
       settle();
       throw;
     }
     settle();
-    switch (s.next_) {
-    case ScriptSlice::Next::finish:
+    if (r.state == se::poll_state::done) {
       finished_ = true;
       result_ = std::move(s.out_);
       return true;
-    case ScriptSlice::Next::yield:
+    }
+    switch (r.wait) {
+    case se::poll_wait::frame:
       ask("await", se::value_t(false), se::value_t(), false);
       return false;
-    case ScriptSlice::Next::await:
+    case se::poll_wait::future:
       ask("await", std::move(s.out_), se::value_t(), true);
       return false;
-    case ScriptSlice::Next::call: {
+    case se::poll_wait::call: {
+      if (is_proc_verb(s.function_)) {
+        ActivationRunner::refuse(s, "PermissionError", s.function_ + ": " + kNoPrograms);
+        return false;
+      }
       if (may_call_ && !may_call_(s.function_)) {
         ActivationRunner::refuse(s, "PermissionError",
                                  s.function_ +
@@ -835,10 +864,14 @@ public:
         ActivationRunner::refuse(s, "NameError", s.function_ + ": no such function here");
         return false;
       }
+      if (starts_programs(s.function_)) { // spawn, fork: a child with this process's verbs
+        ActivationRunner::refuse(s, "PermissionError", s.function_ + ": " + kNoPrograms);
+        return false;
+      }
       ask("call", *fn, se::make_list(std::move(s.args_)), true);
       return false;
     }
-    case ScriptSlice::Next::more:
+    default: // sliced: more to do
       break;
     }
     return false;

@@ -65,7 +65,8 @@ const std::vector<value_t> *list_of(const value_t &v) {
 }
 
 // A list <- takes for a place whose operands it evaluates (assign_forms.cpp plan_assign): (ref seg
-// ...), (nth xs i) or (get-attr d k). Any other list is refused before anything is evaluated.
+// ...), (at x i ...), (nth xs i) or (get-attr d k). Any other list is refused before anything is
+// evaluated.
 bool is_place_form(const value_t &v) {
   const auto *l = list_of(v);
   const symbol *head = l && !l->empty() ? symbol_of((*l)[0]) : nullptr;
@@ -73,6 +74,8 @@ bool is_place_form(const value_t &v) {
     return false;
   if (head->name == "ref")
     return l->size() > 1;
+  if (head->name == "at")
+    return l->size() > 2;
   return (head->name == "nth" || head->name == "get-attr") && l->size() == 3;
 }
 
@@ -237,6 +240,14 @@ classified_program classify_program(std::span<const value_t> forms) {
         break;
       case special_form::ref: // (ref seg ...)
         code_from(1);
+        break;
+      case special_form::incr: // (++ place): a place form's operands are evaluated
+      case special_form::decr:
+      case special_form::post_incr:
+      case special_form::post_decr:
+        code_from(2);
+        if (n > 1 && is_place_form(e[1]))
+          at[1] = place::place_form;
         break;
       case special_form::begin:
       case special_form::return_:

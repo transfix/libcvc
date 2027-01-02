@@ -29,10 +29,12 @@
 #include <cvc/ariadne/conference/room_entities.h>
 #include <cvc/ariadne/holon.h>  // the relay's holon, which runs the document's world (OW7b)
 #include <cvc/ariadne/loader.h> // LoadResult: the load hook that sets the room's rate
+#include <cvc/ariadne/proc_host.h> // a relay's client never reaches proc-* (IO-9a)
 #include <cvc/ariadne/scene_world.h>
 #include <cvc/ariadne/script_engine.h> // a client guest's engine (client_guests:)
 #include <cvc/ariadne/server_document.h>
 #include <cvc/ariadne/value.h>
+#include <cvc/ariadne/world_people.h> // the world's people (OW3)
 #include <cvc/ariadne/world_vehicles.h>
 #include <cvc/core/app.h>
 #include <cvc/physics/backend.h>
@@ -577,6 +579,10 @@ traffic_run run_traffic(const fs::path &path, bool brake, bool walk_round = true
     return r;
   }
   vehicles->set_brake_for_people(brake);
+  // The scripted walkers alone: the world's own people (OW3) are another test's.
+  if (ari::WorldPeople *own = world->people())
+    for (const ari::person_info &p : own->people())
+      own->despawn(p.id);
   ari::holon_config cfg;
   cfg.physics = true;
   ari::holon h(ari::holon_role::server, cfg);
@@ -685,6 +691,80 @@ TEST(ServerDocumentTest, TheTrafficWorldHostsPeopleWalkingAmongItsCars) {
   EXPECT_GT(both.walked_least, braking.walked_least) << "and nobody stands against a car";
   EXPECT_EQ(braking.touches_moving, 0) << "braking alone, no moving car touches anyone";
   EXPECT_GT(steering.fastest, 5.0) << "steering alone, a car ran into one at speed";
+}
+
+// OW3 in the traffic world: six people the world runs (world: avatars: start:), their driver nav@1,
+// wander the streets among its 18 cars for a minute: each walks its route round the blocks, round
+// the cars in its way and waiting for moving ones, and the cars brake for them. No car touches one
+// while it moves; they walk on; the cars drive.
+TEST(ServerDocumentTest, TheTrafficWorldsOwnPeopleWalkAmongItsCars) {
+  if (!ari::AppRuntime::have_yaml())
+    GTEST_SKIP() << "built without yaml-cpp";
+  const fs::path src =
+      fs::path(__FILE__).parent_path().parent_path() / "ariadne" / "worlds" / "traffic.ari";
+  if (!fs::exists(src))
+    GTEST_SKIP() << "no source tree beside this test: " << src.string();
+  if (!cvc::physics::backend_available(cvc::physics::backend::jolt))
+    GTEST_SKIP() << "no Jolt in this build";
+  const fs::path &path = src;
+
+  cvc::app app;
+  ari::ServerDocument doc(app, kRoom);
+  doc.runtime().add_load_hook(
+      [](ari::LoadResult &lr, const std::string &) { lr.scene.clock.hz = 120.0; });
+  for (const std::string &w : doc.load(path.string()))
+    ADD_FAILURE() << "traffic.ari warns: " << w;
+  ari::SceneWorld *world = doc.runtime().scene_world();
+  ASSERT_NE(world, nullptr);
+  ari::WorldVehicles *vehicles = world->vehicles();
+  ASSERT_NE(vehicles, nullptr);
+  ASSERT_NE(world->people(), nullptr);
+  ASSERT_EQ(world->people()->size(), 6u);
+  ari::holon_config cfg;
+  cfg.physics = true;
+  ari::holon h(ari::holon_role::server, cfg);
+  std::string why;
+  ASSERT_TRUE(h.attach_world(world, &why)) << why;
+  doc.runtime().set_world_external(true);
+  int touches = 0, touches_moving = 0;
+  std::vector<ari::entity_info> start;
+  std::map<std::string, double> walked;
+  std::map<std::string, cvc::physics::vec3> last;
+  for (int frame = 0; frame < 60 * 60; ++frame) {
+    h.advance(1.0 / 60.0);
+    doc.step(h.tick(), h.clock().t());
+    const std::vector<ari::entity_info> now = vehicles->entities();
+    if (frame == 60)
+      start = now;
+    for (const ari::entity_info &e : now)
+      if (e.placed && e.person_contact) {
+        ++touches;
+        if (std::fabs(e.speed) > 1.0)
+          ++touches_moving;
+      }
+    for (const std::string &pid : h.people()) {
+      const cvc::physics::vec3 p = h.state(pid).position;
+      if (const auto it = last.find(pid); it != last.end())
+        walked[pid] += std::hypot(p.x - it->second.x, p.y - it->second.y);
+      last[pid] = p;
+    }
+  }
+  ASSERT_EQ(h.people().size(), 6u);
+  int moving = 0;
+  const std::vector<ari::entity_info> end = vehicles->entities();
+  for (std::size_t i = 0; i < end.size() && i < start.size(); ++i)
+    moving += std::hypot(end[i].x - start[i].x, end[i].y - start[i].y) > 10.0 ? 1 : 0;
+  std::vector<double> ws;
+  for (const auto &[pid, d] : walked)
+    ws.push_back(d);
+  std::sort(ws.begin(), ws.end());
+  std::printf("  OW3 the traffic world's own 6 people for a minute: %d of 18 cars drove over 10 m; "
+              "car-person touches %d (%d while the car moved over 1 m/s); people walked %.1f m "
+              "at least, %.1f the median\n",
+              moving, touches, touches_moving, ws.front(), 0.5 * (ws[2] + ws[3]));
+  EXPECT_GE(moving, 12) << "the cars drove among them";
+  EXPECT_EQ(touches_moving, 0) << "no car touched a person while moving";
+  EXPECT_GT(0.5 * (ws[2] + ws[3]), 40.0) << "they walked on";
 }
 
 // The document's own state is never published, whatever prefix it binds under: an entry that is
@@ -861,8 +941,10 @@ TEST(ServerDocumentTest, AClientProgramWritesOnlyWhatItsClientMay) {
 
   const auto pose = run_client(doc, "p1", "(state-set \"pose\" \"teleported\")");
   const auto padded = run_client(doc, "p2", "(state-set \"device \" \"x\")");
-  step_until_done(doc, {pose, padded});
-  ASSERT_TRUE(pose->done && padded->done);
+  const auto origin =
+      run_client(doc, "p3", "(try (state-set \"pose\" 1) (catch (e) (get-attr e \"origin\")))");
+  step_until_done(doc, {pose, padded, origin});
+  ASSERT_TRUE(pose->done && padded->done && origin->done);
   EXPECT_FALSE(pose->outcome.ok);
   EXPECT_EQ(pose->outcome.code, "failed");
   EXPECT_NE(pose->outcome.message.find("PermissionError"), std::string::npos)
@@ -870,9 +952,23 @@ TEST(ServerDocumentTest, AClientProgramWritesOnlyWhatItsClientMay) {
   EXPECT_EQ(value_at(app, "conf.rooms.standup.participants.p1.pose"), "relay");
   EXPECT_FALSE(padded->outcome.ok) << "a path the tree would trim onto the relay's key";
   EXPECT_EQ(value_at(app, "conf.rooms.standup.participants.p2.device"), "<absent>");
+  ASSERT_TRUE(origin->outcome.ok) << origin->outcome.code << ": " << origin->outcome.message;
+  EXPECT_EQ(text(origin->outcome.value), text(cvc::state_exec::value_t(std::string("builtin"))))
+      << "a built-in's exception (ARIADNE_SPEC.md 11.3), not the writer's name";
+
+  // @pose is the path pose (path_native), so the gate checks it as it checks "pose": a gate
+  // that dropped the mark would read the node ("relay") and write somewhere else.
+  const auto at_pose = run_client(doc, "p1", "(state-set @pose \"teleported\")");
+  step_until_done(doc, {at_pose});
+  ASSERT_TRUE(at_pose->done);
+  EXPECT_FALSE(at_pose->outcome.ok);
+  EXPECT_NE(at_pose->outcome.message.find("PermissionError"), std::string::npos)
+      << at_pose->outcome.message;
+  EXPECT_EQ(value_at(app, "conf.rooms.standup.participants.p1.pose"), "relay");
+  EXPECT_EQ(value_at(app, "conf.rooms.standup.participants.p1.relay"), "<absent>");
 }
 
-// T1-1: (<- "path" v) writes through state-put, which the gate wraps as it wraps state-set, and
+// T1-1: (<- @path v) writes through state-put, which the gate wraps as it wraps state-set, and
 // (ref ...) reads through state-ref, a read-lane builtin.
 TEST(ServerDocumentTest, AClientProgramsAssignmentIsGatedAsItsWrites) {
   if (!ari::AppRuntime::have_yaml())
@@ -885,7 +981,7 @@ TEST(ServerDocumentTest, AClientProgramsAssignmentIsGatedAsItsWrites) {
   ASSERT_EQ(doc.read(path), "");
   doc.load(path);
 
-  const auto own = run_client(doc, "p1", "(<- \"score\" 5) (+ (ref \"score\") 1)");
+  const auto own = run_client(doc, "p1", "(<- @score 5) (+ (ref \"score\") 1)");
   step_until_done(doc, {own});
   ASSERT_TRUE(own->done);
   ASSERT_TRUE(own->outcome.ok) << own->outcome.code << ": " << own->outcome.message;
@@ -894,7 +990,7 @@ TEST(ServerDocumentTest, AClientProgramsAssignmentIsGatedAsItsWrites) {
   EXPECT_EQ(cvc::state::instance(app)("conf.rooms.standup.participants.p1.score").valueTypeName(),
             "int");
 
-  const auto pose = run_client(doc, "p1", "(<- \"pose\" \"teleported\")");
+  const auto pose = run_client(doc, "p1", "(<- @pose \"teleported\")");
   step_until_done(doc, {pose});
   ASSERT_TRUE(pose->done);
   EXPECT_FALSE(pose->outcome.ok);
@@ -929,6 +1025,85 @@ TEST(ServerDocumentTest, AClientProgramHasNoWayOut) {
   }
   EXPECT_FALSE(doc.should_close()) << "(quit) is the document's, not a client's";
   EXPECT_EQ(value_at(app, "escaped"), "<absent>");
+}
+
+// IO-2 (S8): relay clients reach no stdio. None of the stdio verbs is in a client program's
+// default-deny environment.
+TEST(ServerDocumentTest, ClientProgramsHaveNoStdioVerbs) {
+  if (!ari::AppRuntime::have_yaml())
+    GTEST_SKIP() << "built without yaml-cpp";
+  TempDir dir;
+  const std::string path = dir.write("server.ari", kClientProgramsDoc);
+  cvc::app app;
+  ari::ServerDocument doc(app, kRoom);
+  ASSERT_EQ(doc.read(path), "");
+  doc.load(path);
+  const char *const sources[] = {"(print 1)",
+                                 "(eprint 1)",
+                                 "(read-line)",
+                                 "(stdio)",
+                                 "(spawn-opts (dict) \"1\")",
+                                 "(spawn-isolated-opts (dict) \"1\")",
+                                 "(msg-send \"stdout\" \"x\")"};
+  int i = 0;
+  for (const char *src : sources) {
+    const auto r = run_client(doc, "p" + std::to_string(i++), src);
+    step_until_done(doc, {r});
+    ASSERT_TRUE(r->done) << src;
+    EXPECT_FALSE(r->outcome.ok) << src << " ran";
+    EXPECT_EQ(r->outcome.code, "failed") << src;
+  }
+}
+
+// ARIADNE_STDIO.md 5.10 (IO-9a, IO-P3): the relay's document runs programs when arisrv allows
+// them, and a client's program never does: not by name, not through apply, not by the name as a
+// string. Each is refused, nothing starts, and the relay runs the next program as before.
+TEST(ServerDocumentTest, AClientProgramNeverReachesProcRun) {
+  if (!ari::AppRuntime::have_yaml())
+    GTEST_SKIP() << "built without yaml-cpp";
+  TempDir dir;
+  const std::string path = dir.write("server.ari", R"(meta: { name: proc server, min_libcvc: 3.7.5 }
+server:
+  client_programs: { steps: 2000 }
+on_tick: |
+  (if (is-null (state-get "has"))
+      (state-set "has" (if (has? "proc-run") "yes" "no")))
+)");
+  cvc::app app;
+  ari::ProcHostConfig any;
+  any.allow_any = true; // the widest a host allows: it still never reaches a client
+  ASSERT_EQ(ari::enable_proc(app, any), "");
+  ari::ServerDocument doc(app, kRoom);
+  ASSERT_EQ(doc.read(path), "");
+  doc.load(path);
+  for (std::uint64_t t = 1; t <= 50 && value_at(app, "ui.docs.arisrv.has") == "<absent>"; ++t)
+    doc.step(t, t / 60.0);
+  EXPECT_EQ(value_at(app, "ui.docs.arisrv.has"), "yes") << "the relay's own document has it";
+
+  const char *const sources[] = {"(proc-run \"proc_echo\" (list \"print\" \"x\"))",
+                                 "(apply proc-run (list \"proc_echo\" (list \"print\" \"x\")))",
+                                 "(apply \"proc-run\" (list \"proc_echo\" (list \"print\" \"x\")))",
+                                 "(proc-run-async \"proc_echo\" (list \"print\" \"x\"))",
+                                 "(has? \"proc-run\")"};
+  int i = 0;
+  for (const char *src : sources) {
+    const auto r = run_client(doc, "p" + std::to_string(i++), src);
+    step_until_done(doc, {r});
+    ASSERT_TRUE(r->done) << src;
+    if (std::string(src).rfind("(has?", 0) == 0) { // a read-lane builtin: it answers, no
+      if (r->outcome.ok)
+        EXPECT_EQ(text(r->outcome.value), "#f") << src;
+      continue;
+    }
+    EXPECT_FALSE(r->outcome.ok) << src << " ran";
+    EXPECT_EQ(r->outcome.code, "failed") << src;
+  }
+  EXPECT_EQ(ari::proc_host_status(app).starts, 0u);
+  const auto after = run_client(doc, "p9", "(+ 1 2)");
+  step_until_done(doc, {after});
+  ASSERT_TRUE(after->done);
+  ASSERT_TRUE(after->outcome.ok) << after->outcome.code << ": " << after->outcome.message;
+  EXPECT_EQ(text(after->outcome.value), "3") << "the relay runs on";
 }
 
 // The refusals: a document that did not opt in, one that has not loaded, a program that does not

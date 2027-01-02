@@ -64,7 +64,7 @@ windows:
               (begin (state-set "library.recent.today.name" "Today")
                      (state-set "library.recent.week.name" "This week")
                      (state-delete "library.recent.loading"))
-              #f)
+              nil)
         context_menu:
           - menu_item: Open
             on: (state-set "status" (str-concat "Opened " (get-attr event "path")))

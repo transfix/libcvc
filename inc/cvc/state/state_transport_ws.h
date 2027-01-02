@@ -55,6 +55,15 @@ using ws_media_frame = media_frame;
 // connect_to_peer() has two client impls selected at compile time — Boost.Beast
 // on native, the browser WebSocket (emscripten/websocket.h) under __EMSCRIPTEN__.
 //
+// wss://. A browser's WebSocket speaks TLS itself. Natively, a client dials a
+// wss:// URL through libcurl (CURLOPT_CONNECT_ONLY): it makes the TCP connection
+// and the TLS session and verifies the server as it does for the host's https://
+// requests (the system's roots, or set_tls_config's CA alone, and the URL's host
+// against the certificate), and the same Beast WebSocket runs over it as over a
+// ws:// socket. The acceptor serves ws:// only: a relay is published on wss://
+// behind a reverse proxy that ends the TLS. dials_wss() says whether this build
+// can, and dial_error() why a dial failed before its upgrade.
+//
 // BUILD. Needs the generated Frame message (protobuf; NOT the gRPC service), so
 // it does not require CVC_ENABLE_GRPC — the proto's MESSAGES are generated for
 // this target even in a grpc-off / wasm build (the gRPC *service* stubs are what
@@ -66,7 +75,8 @@ using ws_media_frame = media_frame;
 // enough to replicate a room tree + room messages between a WS client and the
 // server, and (with relay) across to gRPC clients. DEFERRED to Phase 2, mirroring
 // state_transport_grpc: request_snapshot (the conference late-joiner bootstrap),
-// fetch_chunk (blob data plane), heartbeat, TLS (wss://), and bearer auth.
+// fetch_chunk (blob data plane), heartbeat, and bearer auth. (A client's wss:// is
+// above; a TLS acceptor is not planned.)
 //
 // Lifetime: like the other transports, stop() (or destroy) the transport BEFORE
 // destroying any registered state_cluster_shard, or an in-flight inbound frame
@@ -92,12 +102,31 @@ public:
   std::string listen_address() const;
 
   // ── Client ──
-  // Dial a WebSocket URL ("ws://host:port/path"; "/" path is fine). Opens the
-  // connection, sends Hello, and starts reading inbound frames on a reader
-  // (native: a thread; wasm: the browser event loop). Returns true once the
-  // handshake completes within `timeout`.
+  // Dial a WebSocket URL ("ws://host:port/path" or "wss://host[:port]/path"; "/"
+  // path is fine). Opens the connection, sends Hello, and starts reading inbound
+  // frames on a reader (native: a thread; wasm: the browser event loop). Returns
+  // true once the handshake completes. Natively, a wss:// dial's TLS connection and
+  // its upgrade each have `timeout` (a ws:// dial's sync connect fails fast).
   bool connect_to_peer(const std::string &url,
                        std::chrono::milliseconds timeout = std::chrono::milliseconds(4000));
+
+  // A wss:// relay's certificate, natively: verified against root_ca_pem's certificates (PEM)
+  // alone, as a grpcs:// relay's is (state_transport_grpc::tls_config), or "" for the system's
+  // roots, which the host's https:// requests use. The certificate must name the URL's host (or
+  // address) either way. Set before connect_to_peer(). A browser verifies with its own roots.
+  struct tls_config {
+    std::string root_ca_pem;
+  };
+  void set_tls_config(tls_config cfg) { _tls = std::move(cfg); }
+  // Why the last connect_to_peer() failed before the WebSocket upgrade, where it can say: a
+  // wss:// URL this build cannot dial, or whose TLS connection failed ("the relay's certificate
+  // failed verification: ...", naming an untrusted certificate or one that does not name the
+  // host; "the TLS handshake failed: ..."). "" otherwise: a ws:// URL's failures, and a refused
+  // upgrade, which refusal() says.
+  std::string dial_error() const;
+  // Whether this build dials wss://: a browser's WebSocket, or natively libcurl (7.77 or later,
+  // with TLS) under the WebSocket. Without it a wss:// dial fails, and dial_error() says why.
+  static bool dials_wss();
 
   // Stop the acceptor, close every connection, join reader threads (native).
   void stop();
@@ -149,7 +178,39 @@ public:
   // never seen for such a ghost; the Ping/Pong probe keeps a quiet live one from looking idle. Call
   // periodically. In a browser it closes and deletes a silent link's socket, so its client dials
   // again. Returns how many connections were erased this call.
+  //
+  // A peer that asked for a quiet allowance (below) is kept until it has been silent for the larger
+  // of `timeout` and its ask, the ask taken up to max_quiet(). In a browser, a link is judged only
+  // by time the page itself ran: while the page is hidden (and for kShownGraceS after it is shown
+  // again) the page's own ask stands in for `timeout`, and a call that comes more than
+  // kStalledS after the one before it (the page was held, so its link's messages may still be
+  // waiting for it) only notes the time.
   std::size_t reap_idle(std::chrono::milliseconds timeout) override;
+
+  // Quiet allowances (Ping.quiet_ms). A browser holds a hidden page's main thread, which answers
+  // this transport's Pings, for seconds at a time (its timers are throttled and its frames come
+  // late), so a hidden page asks its relay to take it as alive through a longer silence, and the
+  // relay keeps its link. The ask rides each Ping (the link probe must be on: ping_interval > 0);
+  // a changed ask is sent at once.
+  //   set_quiet_allowance: what this end asks its peers to allow from now on (0: nothing). In a
+  //     browser the transport also asks for kHiddenQuiet by itself while its page is hidden
+  //     (document.hidden, checked each pump_all), and the larger ask is sent.
+  //   set_max_quiet: the most a peer's ask extends reap_idle's timeout on this end (default
+  //     kDefaultMaxQuiet; 0 honours no ask). arisrv's --idle-quiet-max-s.
+  static constexpr std::chrono::milliseconds kHiddenQuiet{std::chrono::hours(1)};
+  static constexpr std::chrono::milliseconds kDefaultMaxQuiet{std::chrono::minutes(2)};
+  static constexpr double kShownGraceS = 10.0;
+  static constexpr double kStalledS = 2.5;
+  void set_quiet_allowance(std::chrono::milliseconds quiet);
+  std::chrono::milliseconds quiet_allowance() const noexcept {
+    return std::chrono::milliseconds(_quiet_ask_ms.load(std::memory_order_relaxed));
+  }
+  void set_max_quiet(std::chrono::milliseconds max) noexcept {
+    _max_quiet_ms.store(max.count() > 0 ? max.count() : 0, std::memory_order_relaxed);
+  }
+  std::chrono::milliseconds max_quiet() const noexcept {
+    return std::chrono::milliseconds(_max_quiet_ms.load(std::memory_order_relaxed));
+  }
 
   // Relay reliability: bring EVERY connection up to date with the current shard snapshot (not just
   // a new one, the way admit does). A client-to-client live re-fan is single-shot with no retry, so
@@ -399,6 +460,8 @@ public:
   // A dialed connection ended with WHY from the relay (a close frame's reason, a refused upgrade's
   // body): refusal() says it from now on. "" changes nothing.
   void note_refusal(std::string why);
+  // A dial failed before its upgrade, for WHY: dial_error() says it until the next dial.
+  void note_dial_error(std::string why);
   state_read_scope read_scope() const;
   // A scoped connection said who it is (its first Hello): set its read scope, on its reader.
   void on_identified(connection &c);
@@ -477,6 +540,18 @@ private:
   std::atomic<std::int64_t> _next_ping_ns{0};
   std::atomic<bool> _ping_started{false};
 
+  // Quiet allowances (set_quiet_allowance, set_max_quiet). _quiet_ask_ms is the host's ask; the
+  // ask sent is the larger of it and, in a browser, the hidden page's (_hidden_ask_ms, from
+  // note_page_visibility at each pump_all). _shown_at_ns is when a hidden page was seen shown
+  // again, and _last_reap_ns when reap_idle last ran (a browser's stall check).
+  std::uint32_t quiet_ask_ms() const noexcept;
+  void note_page_visibility();
+  std::atomic<std::int64_t> _quiet_ask_ms{0};
+  std::atomic<std::int64_t> _hidden_ask_ms{0};
+  std::atomic<std::int64_t> _max_quiet_ms{kDefaultMaxQuiet.count()};
+  std::atomic<std::int64_t> _shown_at_ns{0};
+  std::atomic<std::int64_t> _last_reap_ns{0};
+
   struct impl;
   std::unique_ptr<impl> _impl;
 
@@ -534,7 +609,9 @@ private:
   state_read_scope _read_scope;       // under _inbound_gate_mu
   std::shared_ptr<state_call_gate> _call_gate; // under _inbound_gate_mu
   mutable std::mutex _refusal_mu;
-  std::string _refusal; // refusal(), under _refusal_mu
+  std::string _refusal;    // refusal(), under _refusal_mu
+  std::string _dial_error; // dial_error(), under _refusal_mu
+  tls_config _tls;         // set before connect_to_peer()
   std::atomic<std::uint64_t> _calls_refused{0};
   std::atomic<std::uint64_t> _call_media_dropped{0};
   std::atomic<std::uint64_t> _scope_retractions{0};
