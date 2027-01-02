@@ -12407,13 +12407,21 @@ void Runtime::Impl::finish_move(const std::string &sub, MountSlot &slot) {
   // Its budgets are reset there from now, as an opened application's are: a new frame here would
   // zero the readings its process sends back into them (4.11) before they are read. Each mount's
   // account under it goes, held by a program of it as it moved or not (an idle application's, an
-  // idle nested mount's), now that its copies here are gone.
-  if (group_ || used_scheduler_) {
+  // idle nested mount's), now that its copies here are gone. From the document's scheduler: its
+  // group's, else group 0's if the app has made one, whatever used_scheduler_ says (move_out
+  // clears it, and releases its notes there).
+  if (se::async_scheduler *const here = group_ ? &group_->sched() : app.exec_scheduler_probe()) {
     std::vector<std::shared_ptr<se::frame_account>> accounts;
     for (const auto &[s, other] : mount_slots_)
       if (other.account && path_under(s, sub))
         accounts.push_back(other.account);
-    current_sched().release_accounts(accounts);
+    try {
+      const se::async_scheduler::pump_owner_scope owner(*here); // none pumps it meanwhile
+      here->release_accounts(accounts);
+    } catch (const std::runtime_error &e) { // another thread pumps it: its frames still reset them
+      warn_once("ari: '" + slot.as +
+                "' moved: its budget stays noted here, so it may read 0: " + e.what());
+    }
   }
   slot.process = m.process;
   slot.processes = m.processes;
@@ -17745,6 +17753,14 @@ std::vector<std::shared_ptr<Runtime::Impl::ActionContext>> Runtime::Impl::move_o
       taken.push_back(t.resident.ctx);
     t.resident = Resident{};
   }
+  // Its mounts' frame accounts leave the scheduler it ran in (SH17f): a slot keeps its account, so
+  // a note there would outlive its programs, and that scheduler's frames (group 0's go on) would
+  // reset a budget charged elsewhere from now, in its new group or a moved application's process.
+  std::vector<std::shared_ptr<cvc::state_exec::frame_account>> accounts;
+  for (const auto &[sub, slot] : mount_slots_)
+    if (slot.account)
+      accounts.push_back(slot.account);
+  sched->release_accounts(accounts);
   used_scheduler_ = false;
   return taken;
 }

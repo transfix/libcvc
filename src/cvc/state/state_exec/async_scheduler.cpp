@@ -3662,7 +3662,8 @@ async_scheduler::release_accounts(std::span<const std::shared_ptr<frame_account>
   for (const std::shared_ptr<frame_account> &a : accounts)
     if (a)
       going.insert(a.get());
-  // One a live process here holds is still this scheduler's to reset; a finished one holds none.
+  // One a live process here holds is still this scheduler's to reset. A finished one still holds
+  // its account (nothing clears it at the end), but it is charged nothing more here.
   for (const auto &[pid, qp] : procs_.all())
     if (qp->account && !is_finished(qp->status))
       going.erase(qp->account.get());

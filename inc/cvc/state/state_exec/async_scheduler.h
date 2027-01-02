@@ -803,13 +803,14 @@ public:
   /// returns how many entries were written, 0 without one.
   std::size_t moved_away(std::span<const int> pids, const std::string &place,
                          const std::unordered_map<int, int> &pid_map = {});
-  /// SH17f an application moved, and its frame accounts are charged where it went: each of
-  /// `accounts` that no live process here holds leaves this scheduler's, so wake_awaiting's new
-  /// frame no longer resets what its new place reports into it (the host's copy of a mount's
-  /// budget). It need not have been held as it moved: an idle mount's account stays noted after its
-  /// last process is reaped. One a live process here still holds stays, as it is charged here too
-  /// (AD-9's adopt refuses a move instead when another process shares the account: check_account).
-  /// A process started here on one later notes it again. Call it once the copies here are killed;
+  /// SH17f `accounts` are charged elsewhere from now (an application moved to its own process, a
+  /// document that left this group): each that no live process here holds leaves this scheduler's,
+  /// so wake_awaiting's new frame no longer resets what is charged or reported into it there (the
+  /// host's copy of a mount's budget). It need not be held now: an idle mount's account stays noted
+  /// after its last process is reaped, and a finished process holds its account but has no frames
+  /// left. One a live process here still holds stays, as it is charged here too (AD-9's adopt
+  /// refuses a move instead when another process shares the account: check_account). A process
+  /// started here on one later notes it again. Call it once the processes that go are killed;
   /// returns how many left. Scheduler thread.
   std::size_t release_accounts(std::span<const std::shared_ptr<frame_account>> accounts);
 

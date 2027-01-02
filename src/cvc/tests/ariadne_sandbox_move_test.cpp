@@ -23,8 +23,9 @@
 //   - turning the setting on moves a running application, its on_tick: resident with it, and the
 //     shell's (kill pid) for a moved pid reaches it there;
 //   - a moved application's members are on its mount's budget there (4.11), as an opened one's are:
-//     its resident's heap is measured by that budget's cap, and its steps are charged to it, an idle
-//     one's (nothing running as it moved) too;
+//     its resident's heap is measured by that budget's cap, and its steps are charged to it, an
+//     idle one's (nothing running as it moved) and an idle nested mount's too, and after its
+//     document left group 0 for a group of its own;
 //   - a main window look a moved application sets, with a credential its principal holds, is
 //     fetched as its principal, as an unmoved one's is (ARIADNE_SHELL_SH18b.md 9.2);
 //   - SH17d-5 once moved, its rasters (its resident's and a new program's) are painted there and
@@ -59,6 +60,7 @@
 #include <cvc/ariadne/stream/stream_registry.h>
 #include <cvc/ariadne/stream_intrinsics.h>
 #include <cvc/core/app.h>
+#include <cvc/core/exec_pool.h>
 #include <cvc/core/notify.h>
 #include <cvc/core/process.h>
 #include <cvc/net/credentials.h>
@@ -311,10 +313,18 @@ struct Shell {
   NoteBackend be;
   std::unique_ptr<ca::AppRuntime> art;
   const std::string sub = "ui.shell.includes.boxed";
+  bool host_frames = false; // each frame as a host drives it: the app's groups pumped too
   Shell(const fs::path &d, const std::vector<std::string> &verbs = {},
-        const std::vector<std::string> &extra_args = {})
-      : dir(d) {
+        const std::vector<std::string> &extra_args = {}, bool host = false)
+      : dir(d), host_frames(host) {
     fs::create_directories(dir);
+    // The app's pool before anything makes the lock manager (S1-Q1), with no workers: the frames
+    // pump its groups, group 0's among them.
+    if (host_frames) {
+      cvc::pool_options po;
+      po.threads = 0;
+      app.exec_pool(po);
+    }
     art = std::make_unique<ca::AppRuntime>(app, "ui.shell");
     art->set_backend(be);
     ca::SandboxOptions o;
@@ -336,7 +346,13 @@ struct Shell {
   void load(const char *doc = kShell) { art->load(write_doc(dir, "shell.ari", doc).string()); }
   void frame() {
     rt().render();
-    art->drain();
+    if (!host_frames) {
+      art->drain();
+      return;
+    }
+    art->drain_begin();
+    app.exec_pump_frame();
+    art->drain_end();
   }
   template <class Pred> bool pump_until(Pred pred, int ms = 60000) {
     const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
@@ -725,14 +741,15 @@ TEST_F(Move, TurningTheSettingOnMovesARunningApplication) {
 }
 
 namespace {
-// The steps its mount's budget was charged in the last frame, as measure_mounts and the Budgets
-// window read them.
-std::uint64_t charged(Shell &s) {
+// The steps the budget of the mount at `scope` was charged in the last frame, as measure_mounts and
+// the Budgets window read them.
+std::uint64_t charged(Shell &s, const std::string &scope) {
   for (const ca::Runtime::MountState &m : s.rt().mounts())
-    if (m.scope == s.sub)
+    if (m.scope == scope)
       return m.steps;
   return 0;
 }
+std::uint64_t charged(Shell &s) { return charged(s, s.sub); }
 
 // kMeasured's resident is on its mount's budget where it runs (4.11): with no max_memory of its
 // own, its heap is measured by that budget's cap (its data steps go on), and its steps are charged
@@ -787,12 +804,105 @@ TEST_F(Move, AnIdleApplicationMovedIsOnItsMountsBudget) {
   ASSERT_TRUE(s.open()) << s.status();
   EXPECT_EQ(s.run("(begin (set i 0) (while (< i 1000) (set i (+ i 1))) i)"), "")
       << "a program of it ran here, on its budget";
+  for (const cvc::state_exec::process_info &p : s.app.exec_scheduler().list_processes())
+    EXPECT_TRUE(cvc::state_exec::is_finished(p.status))
+        << "pid " << p.pid << " (" << p.scope << ") runs as it moves";
   cvc::state::instance(s.app)("ui.shell.settings.processes.own").value("1");
   ASSERT_TRUE(s.pump_until([&] { return s.process() != nullptr; }, 30000))
       << posted(s.app, "was not moved");
   const std::shared_ptr<Ending> busy = s.start("(begin (set i 0) (while t (set i (+ i 1))))");
   EXPECT_TRUE(s.pump_until([&] { return charged(s) > 0; }, 30000))
       << "its steps there are charged to its mount's budget (" << busy->how << ")";
+}
+
+// So is a nested mount of it (its own mounts: entry) with nothing running as it moves: a program of
+// it ran here and ended, so its own account is noted here, and it goes with the application's.
+TEST_F(Move, AnIdleNestedMountMovedIsOnItsOwnBudget) {
+  const fs::path inner =
+      write_doc(dir, "apps/inner.ari", R"(meta: { name: Inner, min_libcvc: "0.0.0" }
+root:
+  - text: inner
+)");
+  const std::string outer = std::string(R"(meta: { name: Boxed, min_libcvc: "0.0.0" }
+init: |
+  (state-set "inner.x.uri" ")") +
+                            inner.generic_string() +
+                            R"(")
+root:
+  - mounts: inner
+)";
+  Shell s(dir);
+  s.load();
+  ASSERT_TRUE(s.open(outer)) << s.status();
+  const std::string nested = s.sub + ".includes.x";
+  const auto mounted = [&] {
+    for (const ca::Runtime::MountState &m : s.rt().mounts())
+      if (m.scope == nested)
+        return true;
+    return false;
+  };
+  ASSERT_TRUE(s.pump_until(mounted, 30000)) << "its nested mount never opened";
+  const auto in_nested = [&](const std::string &program) { // as Shell::start, in its mount `x`
+    auto r = std::make_shared<Ending>();
+    if (!s.rt().run_program_in_mount("x", program, [r](const std::string &h) {
+          r->ended = true;
+          r->how = h;
+        }))
+      r->how = "not running";
+    return r;
+  };
+  const std::shared_ptr<Ending> ran =
+      in_nested("(begin (set i 0) (while (< i 1000) (set i (+ i 1))) i)");
+  ASSERT_TRUE(s.pump_until([&] { return ran->ended; }, 30000)) << ran->how;
+  EXPECT_EQ(ran->how, "") << "a program of the nested mount ran here, on its budget";
+  cvc::state::instance(s.app)("ui.shell.settings.processes.own").value("1");
+  ASSERT_TRUE(s.pump_until([&] { return s.process() != nullptr; }, 30000))
+      << posted(s.app, "was not moved");
+  const std::shared_ptr<Ending> busy = in_nested("(begin (set i 0) (while t (set i (+ i 1))))");
+  EXPECT_TRUE(s.pump_until([&] { return charged(s, nested) > 0; }, 30000))
+      << "its steps there are charged to the nested mount's budget (" << busy->how << ")";
+}
+
+// SH17f a document that leaves group 0 for a group of its own (ariadne.exec.isolate_documents, its
+// placement decided again after a late registration) takes its mounts' accounts out of group 0,
+// whose frames go on while another program lives there: each would reset them, so an application's
+// budget read 0 in the document's new group, and again once the application moved to its own
+// process.
+TEST_F(Move, AfterItsDocumentLeavesGroup0AnApplicationIsOnItsMountsBudget) {
+  Shell s(dir, {}, {}, /*host=*/true);
+  s.load();
+  ASSERT_TRUE(s.open()) << s.status();
+  EXPECT_EQ(s.run("(begin (set i 0) (while (< i 1000) (set i (+ i 1))) i)"), "")
+      << "a program of it ran in group 0, on its budget";
+  ASSERT_EQ(s.rt().current_group(), nullptr) << "the shell runs in group 0";
+  cvc::state::instance(s.app)("ariadne.exec.isolate_documents").value(std::string("true"));
+  s.art->register_verb("sh17f-late", [] {});
+  EXPECT_EQ(s.run("(+ 1 1)"), "") << "placed again as it is submitted, with nothing running";
+  ASSERT_NE(s.rt().current_group(), nullptr) << s.rt().isolation_reason();
+  // Another program in group 0 (the loop exec_pool_test runs there): the app's frames pump group 0
+  // only while one lives there.
+  cvc::state_exec::async_scheduler &group0 = s.app.exec_scheduler();
+  const int holder = group0.execute(std::string("(while #t nil)"));
+  const auto lives = [&](int pid) {
+    for (const cvc::state_exec::process_info &p : group0.list_processes())
+      if (p.pid == pid)
+        return !cvc::state_exec::is_finished(p.status);
+    return false;
+  };
+  s.frame();
+  ASSERT_TRUE(lives(holder)) << "the program in group 0 ended: "
+                             << group0.get_exit_error(holder).value_or("");
+  const std::shared_ptr<Ending> busy = s.start("(begin (set i 0) (while t (set i (+ i 1))))");
+  EXPECT_TRUE(s.pump_until([&] { return charged(s) > 0; }, 30000))
+      << "in the document's own group (" << busy->how << ")";
+  cvc::state::instance(s.app)("ui.shell.settings.processes.own").value("1");
+  ASSERT_TRUE(s.pump_until([&] { return s.process() != nullptr; }, 30000))
+      << posted(s.app, "was not moved");
+  EXPECT_TRUE(s.pump_until([&] { return charged(s) > 0; }, 30000))
+      << "moved to its own process (" << busy->how << ")";
+  EXPECT_TRUE(lives(holder)) << "group 0's frames went on throughout";
+  group0.kill(holder);
+  group0.reap(holder);
 }
 
 // SH17d-5 an application moved out paints its rasters there, as one started in its own process
