@@ -10741,7 +10741,10 @@ init: (state-set-tree "hist" (histogram (list 1 2 2 3)))
   `ari: print [python]: line` in the log. The interpreter is one per process, so its lines name no
   document. That holds for a Python program from its first line, before its `host.run()` or without
   one, and for the traceback of one that raises. A line with no newline waits for the rest of it,
-  until the run ends.
+  until the run ends or the program flushes it (`print(..., flush=True)`, an `input()` prompt); what
+  it flushed is a line of its own there. A program that ends without a run of the host's loop, as
+  one with no document does, ends as a headless run does (§9.9): 2 seconds for what it wrote, 141 in
+  place of a 0 when its reader left or a write failed, and a line on `stderr` for what was lost.
   - Any thread may print. Past 1 MiB that the host hasn't taken yet, `sys.stdout` waits for it (at
     most 2 s on a thread that isn't the host's) and `sys.stderr` drops what doesn't fit; a warning
     says what was dropped.
@@ -10820,7 +10823,8 @@ host.run()  # the host's own loop: run's window, snapshot's frames
 - In `arix` the Host has no GL (its mode is `"headless"`).
 - Under `arix run --headless` a run ends when nothing is left that could run (§9.9). An `on_frame`
   hook or a `watch` is work of each frame, so a program with one runs until it, or its document,
-  closes the run (`host.request_close()`). A thread of the program's own doesn't hold it.
+  closes the run (`host.request_close()`). One that ran its frames itself, by `host.run(frames=N)`
+  or `until=`, and ends has no more of that work. A thread of the program's own doesn't hold it.
 
 **`<host> python`.** The embedded interpreter as `python3`, with the host's packages:
 `ariglx python -m pytest`, or `ariglx python -m grl_snam.ariadne live austin-freedrive`. That
@@ -12186,10 +12190,12 @@ document its stdio, `edge_stdio(edge)` over the process's descriptors, `line_std
 lines for a host's log, or a sink of the host's own; `run_headless` is the loop. `StdioLog` is
 `line_stdio` with a cap on each step, for a server's log. `Runtime::stdio_writer(label)` lets the
 host's other writers, an embedded interpreter's streams for one, print beside the document from any
-thread; on the host's own, what it writes goes out at once while the sink has room. A host that goes
-on once its reader has left passes `edge_stdio` `drop_when_gone`. One whose descriptors are the
-process's own calls the edge's `drop_stuck()` after `finish`, so nothing written later waits for a
-reader that stopped reading. A host extension that works each frame says so with
+thread; on the host's own, what it writes goes out at once while the sink has room. A host with a
+loop of its own calls `Runtime::end_stdio_waits` once it has ended, so that the last of those don't
+wait there for a reader that stopped. `end_headless` ends a program that ran no loop by the rules
+above. A host that goes on once its reader has left passes `edge_stdio` `drop_when_gone`. One whose
+descriptors are the process's own calls the edge's `drop_stuck()` after `finish`, so nothing written
+later waits for a reader that stopped reading. A host extension that works each frame says so with
 `AppRuntime::keep_running`, and one whose threads send to the document's programs with
 `expect_messages`. Each scope's keys are its `channels.stdin`, `channels.stdout` and
 `channels.stderr`.

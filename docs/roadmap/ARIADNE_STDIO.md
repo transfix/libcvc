@@ -1395,7 +1395,8 @@ a `room-call`'s arguments. So under arisrv:
   - The host's own last lines, and those of a library in it, would wait for the same reader.
     `stdio_edge::drop_stuck()` points the descriptor finish gave up on at the null device, and the
     other output's where the two are one pipe (`2>&1`). ari's exit lines go through an edge of their
-    own, with the same bound (`LiveWarnings::say`).
+    own, with the same bound (`LiveWarnings::say`). On Windows, and for a named pipe or a terminal on
+    macOS, a descriptor can't be closed while a write is still in it, so it is left as it is.
   - The two outputs share one writer thread, so a reader of `stderr` that stopped reading holds
     `stdout` up behind it, and the reverse. A thread for each would need a rule for `2>&1`, whose
     order the one thread keeps.

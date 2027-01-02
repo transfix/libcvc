@@ -5557,7 +5557,7 @@ its own `channels.stdin`, `channels.stdout` and `channels.stderr` ([ARIADNE.md](
 - A reload opens the three again. What it leaves running (an unchanged module's `on_tick:`, an
   application, a program in flight) keeps its binding and is heard as before, and the input no
   program has read goes to the new document. After a program closed `stdin`, the new document's is
-  at its end.
+  at its end, whether or not the input had ended before that.
 - When `stdout`'s reader leaves, or a write to it fails, the channel closes with the code `gone`,
   and a headless run ends with status 141, unless an `on_signal:` program takes the `SIGPIPE` that
   says so. Found only by the exit's last write, it makes 141 of a status of 0.
