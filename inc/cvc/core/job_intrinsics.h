@@ -85,9 +85,16 @@ class job_call {
 public:
   job_call(cvc::app &app, state_exec::intrinsics_context &ictx, std::string op,
            std::vector<state_exec::value_t> inputs, state_exec::value_t params);
+  // A call from outside a document -- cvc::jobs(app).submit(), the CLI -- which has no program to
+  // resolve a state path under: every input is a data object, and one given as a path throws.
+  job_call(cvc::app &app, std::string op, std::vector<state_exec::value_t> inputs,
+           state_exec::value_t params);
 
   cvc::app &app() const { return *_app; }
-  state_exec::intrinsics_context &context() const { return *_ictx; }
+  // The context the call came from. Throws std::logic_error for a call made outside a document
+  // (has_context() is false there).
+  state_exec::intrinsics_context &context() const;
+  bool has_context() const { return _ictx != nullptr; }
   const std::string &op() const { return _op; }
   std::size_t inputs() const { return _inputs.size(); }
   const state_exec::value_t &input(std::size_t i) const;

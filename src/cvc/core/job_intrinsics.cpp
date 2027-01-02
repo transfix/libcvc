@@ -51,6 +51,17 @@ job_call::job_call(cvc::app &app, se::intrinsics_context &ictx, std::string op,
     : _app(&app), _ictx(&ictx), _op(std::move(op)), _inputs(std::move(inputs)),
       _params(std::move(params)) {}
 
+job_call::job_call(cvc::app &app, std::string op, std::vector<se::value_t> inputs,
+                   se::value_t params)
+    : _app(&app), _ictx(nullptr), _op(std::move(op)), _inputs(std::move(inputs)),
+      _params(std::move(params)) {}
+
+se::intrinsics_context &job_call::context() const {
+  if (!_ictx)
+    throw std::logic_error(_op + ": this call came from outside a document and has no context");
+  return *_ictx;
+}
+
 std::string job_call::where(std::size_t i) const {
   return _op + ": argument " + std::to_string(i + 1);
 }
@@ -69,6 +80,11 @@ boost::any job_call::input_any(std::size_t i) const {
     return (*d)->payload;
   }
   if (const std::string *path = std::get_if<std::string>(&v.v)) {
+    if (!_ictx)
+      throw std::invalid_argument(where(i) + ": '" + *path +
+                                  "' is a state path, and this call came from outside a document, "
+                                  "where there is no program to resolve one under: pass the object "
+                                  "itself");
     // Held while its data is read, as state-get's read is (STATE_EXEC_THREADED.md 4.8): an op's
     // call may run on a worker pumping an isolated document's group, and another group's
     // state-delete must not free the node under it.

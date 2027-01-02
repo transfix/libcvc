@@ -22,6 +22,7 @@
 
 // extensions.cpp — the cvcGL → Ariadne extension bundle (see extensions.h).
 
+#include <cvc/core/jobs.h>                                // install_jobs_intrinsics
 #include <cvc/geometry/pocket_tunnel_intrinsics.h>        // install_pocket_tunnel_intrinsics
 #include <cvc/geometry/secondary_structures_intrinsics.h> // install_secondary_structures_intrinsics
 #include <cvc/geometry/super_secondary_intrinsics.h>      // install_super_secondary_intrinsics
@@ -82,6 +83,10 @@ void register_cvcgl_extensions(cvc::app &app) {
   register_entity_node_types(app);      // "entity_layer"
   register_molecule_node_type(app);     // "molecule" (cvc::mol views: spheres, sticks, cartoon)
   cvc::install_molecule_intrinsics(app); // mol.info, .f2d, the jobs and .dock-* in its documents
+  // Last, so every kind above is registered by the time the job layer takes them
+  // (register_default_job_kinds): jobs.submit, .cancel, .list, .record, .result and .kinds under
+  // `requires: jobs`.
+  cvc::install_jobs_intrinsics(app);
 }
 
 } // namespace ariadne

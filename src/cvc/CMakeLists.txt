@@ -207,6 +207,7 @@ set(INCLUDE_FILES
   ../../inc/cvc/core/notify.h
   ../../inc/cvc/core/server_clock.h
   ../../inc/cvc/core/job_intrinsics.h
+  ../../inc/cvc/core/jobs.h
   ../../inc/cvc/core/process.h
   ../../inc/cvc/core/proc_policy.h
   ../../inc/cvc/core/text.h
@@ -386,6 +387,9 @@ set(SOURCE_FILES
   core/job_keys.cpp
   core/notify.cpp
   core/job_intrinsics.cpp
+  core/jobs.cpp
+  core/jobs_intrinsics.cpp
+  core/default_job_kinds.cpp
   core/process.cpp
   core/proc_policy.cpp
   core/text.cpp

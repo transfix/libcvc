@@ -6604,6 +6604,68 @@ libcvc also has installers that no shipped host calls: `contours.info`; `skeleto
 
 **Guide:** §5.4.
 
+#### The job layer
+
+**Registered:** `install_jobs_intrinsics` (`src/cvc/core/jobs_intrinsics.cpp`), from
+`register_cvcgl_extensions` (`src/cvcGL/ariadne/extensions.cpp`); GL hosts. A document asks for the
+family with `requires: jobs`. **Lanes:** action, and `init:`.
+
+A job verb's three forms above run one computation for the document that asked: the document waits,
+or watches one node. The job layer is the same computation submitted *by name*, with an id, a
+record that outlives the call, and a result read back in pages. A document submits a job and
+forgets about it; the CLI, a later frame, or a server lists it afterwards.
+
+A kind is a name an app registered (`register_default_job_kinds`: every job verb above, under its
+own name, with its own parameter table). `(jobs.kinds)` lists them.
+
+| Form | Arguments | Result |
+|---|---|---|
+| `jobs.submit` | kind-or-dict, the kind's inputs, [params] | the job's id, at once |
+| `jobs.cancel` | id | true when it was asked to stop; false for no such job, or one already ended |
+| `jobs.record` | id | a dict of the record, or nil |
+| `jobs.list` | [filter] | a list of records, newest first |
+| `jobs.result` | id [page] | the summary, or that page (counting from 0); nil for neither |
+| `jobs.kinds` | — | every registered kind's name |
+
+- The first argument is the kind's name, or a dict of `kind`, `owner`, `room` and `key`. A `key`
+  is an idempotency key: a second submit with the same one gives the first job's id and starts
+  nothing. `owner` and `room` are recorded and filtered on, and the server (§J1) limits by them.
+- The inputs are the kind's own, read as its verb reads them: a data object, or a state path
+  holding one. A path is resolved at the submit, and the object it names is held from then on, so a
+  job that waits its turn still runs on what it was given even if the node has since gone; a path
+  that names no node, or a node with no data, is a `ValueError` naming it and no job is made. A
+  dict among the inputs is a `TypeError`, since an input is never a dict: that is a parameter dict
+  in an input's place. A submit from outside a document (`cvc::jobs(app).submit`, the CLI) has no
+  program to resolve a path under, and a job whose input is a path there fails with a message
+  saying to pass the object itself.
+- The parameters are checked against the kind's table at the submit: an unknown key, the wrong
+  kind or a value out of range is a `ValueError` listing every problem, and no job is made. A kind
+  with no table takes the dict unchecked.
+- A record's dict holds `id kind owner room state phase progress error summary created started
+  finished pages work_ms pid`. `state` is `queued`, `running`, `done`, `cancelled` or `failed`;
+  the times are milliseconds since the epoch, 0 for what has not happened. `phase` is the
+  stepper's own while it runs, and the state's once it has ended.
+- The filter is a dict of `kind`, `owner`, `room`, `state` and `limit`; an empty string or a
+  missing key matches everything, and a `state` that is no state is a `ValueError`.
+- A failing step does not raise at the caller: the record's `state` is `failed` and its `error`
+  says what happened. The same holds for a kind whose make refuses the inputs.
+
+The layer also publishes each job under a state-tree node, for a document that wants to watch one
+without asking again:
+
+```
+jobs.<id>.{kind, owner, room, state, phase, progress, error, summary, pages, created, started,
+           finished, stats.work_ms, pid}
+jobs.<id>.pages.<n>    the nth page, on that node's data channel
+```
+
+`progress` is a whole percentage, `summary` the result's first 400 characters as text, and `pages`
+how many pages the result has. The keys are there from the submit, and a watcher sees them
+change as the frames run. A host MAY put the layer's root somewhere else than `jobs`
+(`job_service::root`).
+
+**Guide:** [TEXMOL-F2DOCK-ARISRV-ROADMAP.md](roadmap/TEXMOL-F2DOCK-ARISRV-ROADMAP.md) §5.
+
 #### Molecules
 
 **Registered:** `install_molecule_intrinsics` (`src/cvc/mol/molecule_intrinsics.cpp`), from

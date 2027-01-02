@@ -42,10 +42,11 @@
 #include <cvc/ariadne/host_signals.h>
 #include <cvc/ariadne/humanoid_pose.h>
 #include <cvc/ariadne/pose_stream.h>
-#include <cvc/ariadne/proc_host.h> // cvc exec --proc-*: proc-run (ARIADNE_STDIO.md 5.10)
+#include <cvc/ariadne/proc_host.h>   // cvc exec --proc-*: proc-run (ARIADNE_STDIO.md 5.10)
 #include <cvc/ariadne/script_args.h> // cvc exec: the script's argv and parse-args
 #include <cvc/core/app.h>
 #include <cvc/core/input_trace.h>
+#include <cvc/core/jobs.h>
 #include <cvc/core/param_cli.h>
 #include <cvc/core/types.h>
 #include <cvc/geometry/contours.h>
@@ -104,7 +105,7 @@
 #include <cvc/state/state_exec/intrinsics.h> // cvc exec: the state intrinsics
 #include <cvc/state/state_exec/memory_tracker.h>
 #include <cvc/state/state_exec/parser.h>
-#include <cvc/state/state_exec/printer.h> // cvc exec --print
+#include <cvc/state/state_exec/printer.h>          // cvc exec --print
 #include <cvc/state/state_exec/process_snapshot.h> // kMovedExitError
 #include <cvc/state/state_exec/scheduler.h>
 #if defined(CVC_ENABLE_WS)
@@ -3861,6 +3862,179 @@ static int cmd_ps(cvc::app &app, int argc, char **argv) {
 }
 
 // ---------------------------------------------------------------------------
+// Jobs (cvc/core/jobs.h; TEXMOL-F2DOCK-ARISRV-ROADMAP.md row J0)
+// ---------------------------------------------------------------------------
+
+static const char *job_state_word(cvc::job_state s) { return cvc::to_string(s); }
+
+static int cmd_jobs(cvc::app &app, int argc, char **argv) {
+  po::options_description desc(
+      "cvc jobs - the job layer's kinds and a store's records (cvc/core/jobs.h)\n\n"
+      "Operations:\n"
+      "  kinds              the kinds this build can run, with their inputs and parameters\n"
+      "  list               a store's records, newest first\n"
+      "  show <id>          one record in full\n"
+      "  result <id>        its summary, or one page with --page\n"
+      "  forget <id>        take it out of the store\n\n"
+      "A job runs inside an app: a document's (jobs.submit ...), or a server's submit call. This\n"
+      "process has no jobs of its own, so every operation but `kinds` reads a store directory\n"
+      "(--store, or CVC_JOB_STORE).\n\n"
+      "  cvc jobs kinds\n"
+      "  cvc jobs list --store ~/.cvc/jobs --state failed\n"
+      "  cvc jobs result j7 --page 0 --store ~/.cvc/jobs\n");
+  std::string op, id, store_dir, kind, owner, room, state;
+  int page = -1;
+  std::size_t limit = 0;
+  // clang-format off
+  desc.add_options()
+    ("help,h", "show help")
+    ("op", po::value<std::string>(&op)->required(), "kinds, list, show, result or forget")
+    ("id", po::value<std::string>(&id), "show, result, forget: the job's id")
+    ("store", po::value<std::string>(&store_dir), "the store's directory (default: $CVC_JOB_STORE)")
+    ("kind", po::value<std::string>(&kind), "list: only this kind")
+    ("owner", po::value<std::string>(&owner), "list: only this owner")
+    ("room", po::value<std::string>(&room), "list: only this room")
+    ("state", po::value<std::string>(&state), "list: queued, running, done, cancelled or failed")
+    ("limit", po::value<std::size_t>(&limit)->default_value(0), "list: at most this many (0: all)")
+    ("page", po::value<int>(&page)->default_value(-1), "result: the page, counting from 0 (default: the summary)");
+  // clang-format on
+  po::positional_options_description pos;
+  pos.add("op", 1).add("id", 1);
+  po::variables_map vm;
+  po::store(po::command_line_parser(argc, argv).options(desc).positional(pos).run(), vm);
+  if (vm.count("help")) {
+    std::cout << desc << "\n";
+    return 0;
+  }
+  po::notify(vm);
+
+  cvc::register_default_job_kinds(app);
+
+  if (op == "kinds") {
+    const std::vector<std::string> names = cvc::job_kind_names(app);
+    std::cout << std::left << std::setw(34) << "KIND" << std::setw(8) << "INPUTS" << "PARAMETERS"
+              << "\n";
+    for (const std::string &name : names) {
+      const std::shared_ptr<const cvc::job_kind> k = cvc::find_job_kind(app, name);
+      std::cout << std::left << std::setw(34) << name << std::setw(8) << k->inputs
+                << (k->params ? k->params->name : std::string("(none)")) << "\n";
+    }
+    std::cout << names.size() << " kinds\n";
+    return 0;
+  }
+
+  if (store_dir.empty())
+    if (const char *from_env = std::getenv("CVC_JOB_STORE"))
+      store_dir = from_env;
+  if (store_dir.empty()) {
+    std::cerr << "cvc jobs " << op
+              << ": this process has no jobs of its own; pass --store DIR (or set CVC_JOB_STORE) "
+                 "to read a store a running app wrote\n";
+    return 1;
+  }
+  auto store = std::make_shared<cvc::file_job_store>(store_dir);
+  cvc::job_service &svc = cvc::jobs(app);
+  svc.store(store);
+  if (store->skipped() > 0)
+    std::cerr << "warning: " << store->skipped() << " record(s) in " << store_dir
+              << " could not be read\n";
+
+  if (op == "list") {
+    cvc::job_filter f;
+    f.kind = kind;
+    f.owner = owner;
+    f.room = room;
+    f.limit = limit;
+    if (!state.empty()) {
+      f.state = cvc::job_state_from_string(state);
+      if (!f.state) {
+        std::cerr << "cvc jobs list: --state " << state
+                  << " is no state (queued, running, done, cancelled, failed)\n";
+        return 1;
+      }
+    }
+    const std::vector<cvc::job_record> records = svc.list(f);
+    std::cout << std::left << std::setw(8) << "ID" << std::setw(26) << "KIND" << std::setw(11)
+              << "STATE" << std::setw(9) << "PROGRESS" << std::setw(7) << "PAGES" << "OWNER"
+              << "\n";
+    for (const cvc::job_record &r : records) {
+      std::ostringstream progress;
+      progress << std::fixed << std::setprecision(0) << r.progress * 100.0 << "%";
+      std::cout << std::left << std::setw(8) << r.id << std::setw(26) << r.kind << std::setw(11)
+                << job_state_word(r.state) << std::setw(9) << progress.str() << std::setw(7)
+                << r.pages << r.owner << "\n";
+    }
+    std::cout << records.size() << " job(s)\n";
+    return 0;
+  }
+
+  if (id.empty()) {
+    std::cerr << "cvc jobs " << op << ": takes a job's id\n";
+    return 1;
+  }
+
+  if (op == "show") {
+    const std::optional<cvc::job_record> r = svc.record(id);
+    if (!r) {
+      std::cerr << "cvc jobs show: " << store_dir << " holds no job " << id << "\n";
+      return 1;
+    }
+    std::cout << "id:        " << r->id << "\n"
+              << "kind:      " << r->kind << "\n"
+              << "state:     " << job_state_word(r->state) << "\n"
+              << "phase:     " << r->phase << "\n"
+              << "progress:  " << std::fixed << std::setprecision(1) << r->progress * 100.0 << "%\n"
+              << "owner:     " << r->owner << "\n"
+              << "room:      " << r->room << "\n"
+              << "created:   " << r->created_ms << " ms\n"
+              << "started:   " << r->started_ms << " ms\n"
+              << "finished:  " << r->finished_ms << " ms\n"
+              << "work:      " << r->work_ms << " ms\n"
+              << "pages:     " << r->pages << " (" << r->pages_stored << " stored)\n";
+    if (!r->error.empty())
+      std::cout << "error:     " << r->error << "\n";
+    if (!r->summary_text.empty())
+      std::cout << "summary:   " << r->summary_text << "\n";
+    return 0;
+  }
+
+  if (op == "result") {
+    if (page < -1) {
+      std::cerr << "cvc jobs result: --page counts from 0\n";
+      return 2;
+    }
+    if (!svc.record(id)) {
+      std::cerr << "cvc jobs result: " << store_dir << " holds no job " << id << "\n";
+      return 1;
+    }
+    const cvc::state_exec::value_t value =
+        page < 0 ? svc.summary(id) : svc.page(id, static_cast<std::size_t>(page));
+    if (value.is_nil()) {
+      std::cerr << "cvc jobs result: " << id
+                << (page < 0 ? " has no summary" : " has no page " + std::to_string(page))
+                << " in this store\n";
+      return 1;
+    }
+    cvc::state_exec::print_options popts;
+    popts.strict = false;
+    std::cout << cvc::state_exec::print_source(value, popts) << "\n";
+    return 0;
+  }
+
+  if (op == "forget") {
+    if (!svc.forget(id)) {
+      std::cerr << "cvc jobs forget: " << store_dir << " holds no job " << id << "\n";
+      return 1;
+    }
+    std::cout << "forgot " << id << "\n";
+    return 0;
+  }
+
+  std::cerr << "cvc jobs: " << op << " is no operation (kinds, list, show, result, forget)\n";
+  return 1;
+}
+
+// ---------------------------------------------------------------------------
 // XMLRPC commands (conditional)
 // ---------------------------------------------------------------------------
 
@@ -6381,6 +6555,7 @@ static const command_entry commands[] = {
   {"state",          "State",           "get/set/list state tree values",                cmd_state},
   {"cluster-status", "State Server",    "display cluster health report",                 cmd_cluster_status},
   {"ps",             "State Exec",      "list state_exec processes",                     cmd_ps},
+  {"jobs",           "State Exec",      "the job layer: its kinds, and a store's records",cmd_jobs},
 
   // ── Vehicle physics ──
   {"plant-log",      "Vehicle Physics", "log nav driving Jolt vehicles for plant fitting", cmd_plant_log},

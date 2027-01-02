@@ -15,6 +15,7 @@ set(CVC_PORT_TESTS
   param_panel_test
   result_job_test
   job_intrinsics_test
+  jobs_test
   tet_complex_test
   skeleton_test
   skeleton_intrinsics_test
