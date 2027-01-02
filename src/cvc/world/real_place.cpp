@@ -8,15 +8,18 @@
   License version 2.1 as published by the Free Software Foundation.
 */
 
-// Real places, the deterministic half (cvc/world/real_place.h): params, the frame, the elevation
-// request, decoding its reply, and the bundle. The fetch is real_place_fetch.cpp.
+// Real places, the deterministic half (cvc/world/real_place.h): params, the frame, the requests,
+// decoding the elevation, and the bundle. The fetch is real_place_fetch.cpp, and what is made of
+// OpenStreetMap real_place_osm.cpp.
+
+#include "real_place_osm.h"
+#include "real_place_text.h"
 
 #include <algorithm>
 #include <boost/property_tree/json_parser.hpp>
 #include <boost/property_tree/ptree.hpp>
 #include <cmath>
 #include <cstdint>
-#include <cstdio>
 #include <cstring>
 #include <cvc/core/text.h>
 #include <cvc/geometry/height_field.h>
@@ -36,23 +39,7 @@ namespace pt = boost::property_tree;
 
 // ── Exact text ──────────────────────────────────────────────────────────────────────────────────
 
-// A value in millionths as a decimal: no exponent, no trailing zeros, "-0" as "0".
-std::string millionths_text(long long m) {
-  const bool neg = m < 0;
-  const unsigned long long a =
-      neg ? 0ull - static_cast<unsigned long long>(m) : static_cast<unsigned long long>(m);
-  std::string s = std::to_string(a / 1000000ull);
-  unsigned long long frac = a % 1000000ull;
-  if (frac != 0) {
-    std::string f = std::to_string(frac);
-    f.insert(0, 6 - f.size(), '0');
-    while (!f.empty() && f.back() == '0')
-      f.pop_back();
-    s += "." + f;
-  }
-  return (neg && a != 0 ? "-" : "") + s;
-}
-
+std::string millionths_text(long long m) { return scaled_text(m, 6); }
 long long to_millionths(double v) { return std::llround(v * 1e6); }
 double from_millionths(long long m) { return static_cast<double>(m) / 1e6; }
 
@@ -64,45 +51,25 @@ std::string halves_text(long long twice) {
   return (neg ? "-" : "") + s;
 }
 
-std::string json_string(const std::string &v) {
-  std::string out = "\"";
-  for (const char ch : v) {
-    const unsigned char c = static_cast<unsigned char>(ch);
-    switch (c) {
-    case '"':
-      out += "\\\"";
-      break;
-    case '\\':
-      out += "\\\\";
-      break;
-    case '\n':
-      out += "\\n";
-      break;
-    case '\r':
-      out += "\\r";
-      break;
-    case '\t':
-      out += "\\t";
-      break;
-    default:
-      if (c < 0x20) {
-        char b[8];
-        std::snprintf(b, sizeof b, "\\u%04x", c);
-        out += b;
-      } else {
-        out.push_back(ch);
-      }
-    }
-  }
-  return out + "\"";
-}
-
 double number_field(const pt::ptree &j, const std::string &key) {
   const auto v = j.get_optional<std::string>(key);
   double d = 0.0;
   if (!v || !cvc::text::parse_number(*v, d) || !std::isfinite(d))
     throw std::invalid_argument("real_place: params: '" + key + "' is missing or not a number");
   return d;
+}
+
+// "2026-12-01", or empty.
+void check_osm_date(const std::string &d) {
+  bool ok = d.empty() || (d.size() == 10 && d[4] == '-' && d[7] == '-');
+  for (std::size_t i = 0; ok && i < d.size(); ++i)
+    ok = i == 4 || i == 7 || (d[i] >= '0' && d[i] <= '9');
+  if (ok && !d.empty()) {
+    const int month = (d[5] - '0') * 10 + (d[6] - '0'), day = (d[8] - '0') * 10 + (d[9] - '0');
+    ok = month >= 1 && month <= 12 && day >= 1 && day <= 31;
+  }
+  if (!ok)
+    throw std::invalid_argument("real_place: osm_date is not a date as 2026-12-01");
 }
 
 void check_params(const real_place_params &p) {
@@ -120,6 +87,7 @@ void check_params(const real_place_params &p) {
     throw std::invalid_argument("real_place: the box is more than 6 degrees wide");
   if (p.cell_m < 1 || p.cell_m > 100)
     throw std::invalid_argument("real_place: cell_m is not a whole number of metres in 1..100");
+  check_osm_date(p.osm_date);
 }
 
 std::uint32_t le32(const char *p) {
@@ -146,11 +114,7 @@ std::string error_reply_text(const std::string &bytes) {
       return msg;
   } catch (const std::exception &) {
   }
-  std::string head = bytes.substr(0, 200);
-  for (char &c : head)
-    if (static_cast<unsigned char>(c) < 0x20)
-      c = ' ';
-  return head;
+  return printable_head(bytes);
 }
 
 void check_input(const real_place_input &in, const char *name) {
@@ -171,18 +135,61 @@ std::string input_json(const real_place_input &in) {
   return "{\"sha256\":" + json_string(sha) + ",\"uri\":" + json_string(in.uri) + "}";
 }
 
-constexpr char kAttribution[] =
-    "{\n"
-    "  \"sources\": [\n"
+// attribution.json's sources: what the bundle's maker and its viewers must credit (section 9).
+constexpr char kTerrainSource[] =
     "    {\n"
     "      \"layer\": \"terrain\",\n"
     "      \"name\": \"USGS 3D Elevation Program (3DEP) Bare Earth DEM\",\n"
     "      \"licence\": \"Public domain (U.S. Government work)\",\n"
     "      \"credit\": \"USGS National Map 3D Elevation Program (3DEP)\",\n"
     "      \"url\": \"https://www.usgs.gov/3d-elevation-program\"\n"
-    "    }\n"
-    "  ]\n"
-    "}\n";
+    "    }";
+constexpr char kOsmSource[] = "      \"name\": \"OpenStreetMap\",\n"
+                              "      \"licence\": \"Open Database License (ODbL) 1.0\",\n"
+                              "      \"credit\": \"\xc2\xa9 OpenStreetMap contributors, ODbL\",\n"
+                              "      \"url\": \"https://www.openstreetmap.org/copyright\"\n"
+                              "    }";
+
+// The OpenStreetMap layers p asks for, in the order the params' text has them.
+std::vector<std::string> osm_layers(const real_place_params &p) {
+  std::vector<std::string> v;
+  if (p.buildings)
+    v.push_back("buildings");
+  if (p.streets)
+    v.push_back("streets");
+  if (p.surfaces)
+    v.push_back("surfaces");
+  return v;
+}
+
+std::string attribution(const real_place_params &p) {
+  std::string s = std::string("{\n  \"sources\": [\n") + kTerrainSource;
+  if (p.osm()) {
+    std::string layers;
+    for (const std::string &l : osm_layers(p))
+      layers += (layers.empty() ? "" : ", ") + l;
+    s += ",\n    {\n      \"layer\": " + json_string(layers) + ",\n" + kOsmSource;
+  }
+  return s + "\n  ]\n}\n";
+}
+
+// Percent-encoded, but for what a URL's query may hold as it is.
+std::string query_text(const std::string &s) {
+  constexpr char hex[] = "0123456789ABCDEF";
+  std::string out;
+  for (const char ch : s) {
+    const unsigned char c = static_cast<unsigned char>(ch);
+    if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-' ||
+        c == '.' || c == '_' || c == '~') {
+      out.push_back(ch);
+    } else {
+      out.push_back('%');
+      out.push_back(hex[c >> 4]);
+      out.push_back(hex[c & 15]);
+    }
+  }
+  return out;
+}
 
 } // namespace
 
@@ -233,16 +240,40 @@ real_place_params real_place_params_from_json(const std::string &json) {
       throw std::invalid_argument("real_place: cell_m is not a whole number of metres in 1..100");
     p.cell_m = static_cast<int>(d);
   }
+  if (const auto layers = j.get_child_optional("layers")) {
+    p.buildings = p.streets = p.surfaces = false;
+    if (layers->empty())
+      throw std::invalid_argument("real_place: params: 'layers' is not a list of layers");
+    for (const auto &kv : *layers) {
+      const std::string &l = kv.second.data();
+      if (!kv.first.empty())
+        throw std::invalid_argument("real_place: params: 'layers' is not a list of layers");
+      if (l == "buildings")
+        p.buildings = true;
+      else if (l == "streets")
+        p.streets = true;
+      else if (l == "surfaces")
+        p.surfaces = true;
+      else if (l != "terrain")
+        throw std::invalid_argument("real_place: params: no layer '" + l +
+                                    "' (terrain, buildings, streets, surfaces)");
+    }
+  }
+  p.osm_date = j.get<std::string>("osm_date", "");
   check_params(p);
   return p;
 }
 
 std::string real_place_params_json(const real_place_params &p) {
+  std::string layers = "\"terrain\"";
+  for (const std::string &l : osm_layers(p))
+    layers += "," + json_string(l);
   return "{\"bbox\":{\"east\":" + millionths_text(to_millionths(p.east)) +
          ",\"north\":" + millionths_text(to_millionths(p.north)) +
          ",\"south\":" + millionths_text(to_millionths(p.south)) +
          ",\"west\":" + millionths_text(to_millionths(p.west)) +
-         "},\"cell_m\":" + std::to_string(p.cell_m) + "}";
+         "},\"cell_m\":" + std::to_string(p.cell_m) + ",\"layers\":[" + layers + "]" +
+         (p.osm_date.empty() ? "" : ",\"osm_date\":" + json_string(p.osm_date)) + "}";
 }
 
 // ── The frame ───────────────────────────────────────────────────────────────────────────────────
@@ -306,6 +337,45 @@ std::string real_place_dem_url(const real_place_frame &f) {
          "&format=bsq&pixelType=F32&interpolation=RSP_BilinearInterpolation&f=image";
 }
 
+std::string real_place_osm_url(const real_place_params &p, const real_place_frame &f) {
+  check_osm_date(p.osm_date);
+  if (f.max_x - f.min_x > real_place_max_osm_m || f.max_y - f.min_y > real_place_max_osm_m)
+    throw std::invalid_argument("real_place: the box is too large for OpenStreetMap's layers (" +
+                                std::to_string(real_place_max_osm_m / 1000) +
+                                " km a side at most): a smaller one, or \"layers\": [\"terrain\"]");
+  // The terrain is a rectangle in UTM, whose edges bow in degrees: the box around its corners and
+  // edges' middles, grown by some 20 m.
+  double s = 90.0, w = 180.0, n = -90.0, e = -180.0;
+  for (int i = 0; i <= 2; ++i)
+    for (int k = 0; k <= 2; ++k) {
+      const geo::lat_lon at = geo::from_utm(
+          {f.zone, f.north, f.origin_easting + f.min_x + (f.max_x - f.min_x) * i / 2.0,
+           f.origin_northing + f.min_y + (f.max_y - f.min_y) * k / 2.0});
+      s = std::min(s, at.lat);
+      n = std::max(n, at.lat);
+      w = std::min(w, at.lon);
+      e = std::max(e, at.lon);
+    }
+  constexpr long long grow = 200; // millionths of a degree
+  const std::string box = millionths_text(to_millionths(s) - grow) + "," +
+                          millionths_text(to_millionths(w) - grow) + "," +
+                          millionths_text(to_millionths(n) + grow) + "," +
+                          millionths_text(to_millionths(e) + grow);
+  std::string q = "[out:json][timeout:150][maxsize:268435456]";
+  if (!p.osm_date.empty())
+    q += "[date:\"" + p.osm_date + "T00:00:00Z\"]";
+  q += "[bbox:" + box + "];(";
+  // Every layer's, whichever are asked for, so a place has one extract in the cache.
+  for (const char *what :
+       {"building", "highway", "natural", "waterway", "landuse", "leisure", "amenity=parking"}) {
+    q += std::string("way[") + what + "];";
+    if (std::string(what) != "highway")
+      q += std::string("relation[type=multipolygon][") + what + "];";
+  }
+  q += ");out body geom;";
+  return "https://overpass-api.de/api/interpreter?data=" + query_text(q);
+}
+
 // ── Decoding the elevation ──────────────────────────────────────────────────────────────────────
 
 real_place_dem decode_real_place_dem(const std::string &bytes, int rows, int cols) {
@@ -361,8 +431,14 @@ real_place_dem decode_real_place_dem(const std::string &bytes, int rows, int col
 
 // ── The world and its bundle ────────────────────────────────────────────────────────────────────
 
-world_geometry real_place_world(const real_place_params &p, const real_place_inputs &inputs) {
+namespace {
+
+// The world, and the files its OpenStreetMap layers add.
+world_geometry make_world(const real_place_params &p, const real_place_inputs &inputs,
+                          city_bundle_files &extra) {
   check_input(inputs.dem, "dem");
+  if (p.osm())
+    check_input(inputs.osm, "osm");
   const real_place_frame f = real_place_frame_of(p);
   const real_place_dem dem = decode_real_place_dem(*inputs.dem.bytes, f.rows, f.cols);
   // The reply runs north first; the height field's row 0 is the minimum y.
@@ -374,21 +450,50 @@ world_geometry real_place_world(const real_place_params &p, const real_place_inp
   auto field = std::make_shared<cvc::height_field>(
       f.rows, f.cols, f.min_x, f.min_y, static_cast<double>(f.cell_m),
       static_cast<double>(f.cell_m), std::move(heights));
+  const surface_registry &reg = surface_registry::builtin();
+  real_place_layers layers;
+  if (p.osm())
+    layers = real_place_layers_of(p, f, osm::parse(*inputs.osm.bytes), *field);
+  if (!layers.surfaces.empty())
+    field->set_cell_materials(std::move(layers.surfaces));
   world_geometry w;
   geometry_item t;
   t.name = "terrain";
   t.geometry = field;
-  t.surface = surface_registry::builtin().by_name("dirt");
+  t.surface = reg.by_name("dirt");
   w.add(t);
+  if (layers.buildings) {
+    geometry_item b;
+    b.name = "buildings";
+    b.geometry = layers.buildings;
+    b.surface = reg.by_name("building_concrete");
+    w.add(b);
+  }
+  if (layers.roads) {
+    geometry_item r;
+    r.name = "roads";
+    r.geometry = layers.roads;
+    r.surface = reg.by_name("asphalt");
+    r.roles = role_render;
+    w.add(r);
+  }
+  extra = std::move(layers.extra);
   return w;
+}
+
+} // namespace
+
+world_geometry real_place_world(const real_place_params &p, const real_place_inputs &inputs) {
+  city_bundle_files extra;
+  return make_world(p, inputs, extra);
 }
 
 city_bundle_files real_place_bundle(app &ctx, const real_place_params &p,
                                     const real_place_inputs &inputs) {
-  const world_geometry w = real_place_world(p, inputs);
+  city_bundle_write info;
+  const world_geometry w = make_world(p, inputs, info.extra);
   const real_place_frame f = real_place_frame_of(p);
 
-  city_bundle_write info;
   info.generator.name = real_place_generator;
   info.generator.version = std::to_string(real_place_generator_version);
   info.generator.seed = 0;
@@ -396,7 +501,8 @@ city_bundle_files real_place_bundle(app &ctx, const real_place_params &p,
   // build the same world.
   std::string params = real_place_params_json(p);
   params.pop_back(); // the closing brace
-  params += ",\"inputs\":{\"dem\":" + input_json(inputs.dem) + "}}";
+  params += ",\"inputs\":{\"dem\":" + input_json(inputs.dem) +
+            (p.osm() ? ",\"osm\":" + input_json(inputs.osm) : std::string()) + "}}";
   info.generator.params = params;
 
   city_bundle_geo g;
@@ -408,7 +514,7 @@ city_bundle_files real_place_bundle(app &ctx, const real_place_params &p,
   g.north = p.north;
   g.east = p.east;
   info.geo = g;
-  info.extra["attribution.json"] = std::make_shared<const std::string>(kAttribution);
+  info.extra["attribution.json"] = std::make_shared<const std::string>(attribution(p));
   return city_bundle_bytes(ctx, w, info);
 }
 

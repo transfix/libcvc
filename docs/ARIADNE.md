@@ -6064,8 +6064,8 @@ The same params from the same directory name the same dataset: a relative path i
 documents in different directories get a dataset each. A host adds generators with
 `register_data_generator`.
 
-The built-in `real_place` makes the ground of a real place from public data, as a version 2 city
-bundle ([REAL-PLACES.md](roadmap/REAL-PLACES.md); terrain only so far):
+The built-in `real_place` makes a real place from public data, as a version 2 city bundle
+([REAL-PLACES.md](roadmap/REAL-PLACES.md)): its ground, buildings, streets and the ground's surfaces:
 
 ```yaml
 data:
@@ -6074,11 +6074,17 @@ data:
     params:
       bbox: { south: 30.25, west: -97.76, north: 30.27, east: -97.74 }   # WGS 84 degrees
       cell_m: 1                                                          # the terrain's spacing
+      layers: [terrain, buildings, streets, surfaces]                    # the default: all
+      osm_date: "2026-12-01"                                             # OpenStreetMap on that day
 ```
 
-Its elevation is USGS 3DEP's, fetched under the rules a `uri:` is: the host's network must be on
-and its policy must allow `https://elevation.nationalmap.gov`, and a sandboxed document's request
-is refused. A reply is kept in the data cache, so a place fetched once builds again with the
+Its elevation is USGS 3DEP's and the rest is OpenStreetMap's, fetched under the rules a `uri:` is:
+the host's network must be on and its policy must allow `https://elevation.nationalmap.gov` and
+`https://overpass-api.de`, and a sandboxed document's request is refused. `layers: [terrain]` asks
+USGS alone; the others take a box of at most 30 km a side. Without `osm_date`, OpenStreetMap is as
+it was when the place was first fetched. Water is a surface of the ground, with no water level.
+What is made from OpenStreetMap is under its ODbL licence: show `attribution.json`'s credits.
+ A reply is kept in the data cache, so a place fetched once builds again with the
 network off. A browser does not fetch it: make the bundle natively and load that by its `uri:`.
 The world's x and y are metres east and north of the box's centre, and `world.json`'s `geo` says
 where that is.
@@ -6131,8 +6137,8 @@ for an archive or a directory, and otherwise one picked by the file's extension:
 A host adds its own with `register_data_decoder`.
 
 **Generators.** `generate: NAME` with `params:` makes a dataset instead of fetching it:
-`generated_world` (core: a world, as a version 2 city bundle), `real_place` (core: a real place's
-ground, fetched from public data) and, in cvcGL hosts, `sdf` (a mesh's
+`generated_world` (core: a world, as a version 2 city bundle), `real_place` (core: a real place,
+fetched from public data) and, in cvcGL hosts, `sdf` (a mesh's
 signed distance field, as `volume`: `params: { mesh: stanford.bunny, dim: 64, algorithm: v2,
 fit: { height: 100, up: y } }`, `mesh` a mesh URI or a file beside the document) and `mesh` (a mesh
 as `geometry`: `params: { mesh: stanford.bunny, triangles: 4000, fit: { height: 100, up: y } }`,

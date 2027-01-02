@@ -12,12 +12,14 @@
 // client, kept in a content cache. Nothing here is deterministic; real_place.cpp builds the world
 // from what this returns.
 
+#include <algorithm>
 #include <boost/property_tree/json_parser.hpp>
 #include <boost/property_tree/ptree.hpp>
 #include <chrono>
 #include <ctime>
 #include <cvc/net/http_client.h>
 #include <cvc/state/state_blob_store.h> // sha256_hex
+#include <cvc/world/osm.h>
 #include <cvc/world/real_place.h>
 #include <filesystem>
 #include <fstream>
@@ -133,11 +135,12 @@ void keep(const std::string &dir, const real_place_input &in) {
   write_file(fs::path(dir) / (key + ".json"), o.str());
 }
 
-// GET `uri`, trying again after a transport failure or a 5xx. `check` throws std::runtime_error
-// for a reply that is not what was asked for (an error the service answers with 200).
+// GET `uri`, trying again after a transport failure, a 5xx or a 429. `take` is given the reply and
+// returns the bytes to keep; it throws std::runtime_error for one that is not what was asked for
+// (an error the service answers with 200).
 real_place_input get(const std::string &uri, std::size_t max_bytes,
                      const real_place_fetch_options &options,
-                     const std::function<void(const std::string &)> &check) {
+                     const std::function<std::string(const std::string &)> &take) {
   real_place_input in;
   if (cached(options.cache_dir, uri, in))
     return in;
@@ -148,30 +151,32 @@ real_place_input get(const std::string &uri, std::size_t max_bytes,
   req.user_agent = "libcvc-real-place/" + std::to_string(real_place_generator_version);
   const int attempts = options.attempts < 1 ? 1 : options.attempts;
   std::string last;
+  bool slow_down = false;
   for (int a = 0; a < attempts; ++a) {
     if (a > 0) {
-      const int ms = 1000 << (a - 1);
+      const int ms = (slow_down ? 5000 : 1000) << std::min(a - 1, 6);
       if (options.sleep)
         options.sleep(ms);
       else
         std::this_thread::sleep_for(std::chrono::milliseconds(ms));
     }
     const cvc::net::HttpResponse r = options.send(req);
+    slow_down = r.ok && r.status == 429;
     if (!r.ok) {
       last = r.error;
       continue;
     }
-    if (r.status >= 500) {
+    if (r.status >= 500 || r.status == 429) {
       last = "HTTP " + std::to_string(r.status);
       continue;
     }
     if (r.status != 200)
       throw std::runtime_error("real_place: " + uri + " answered HTTP " + std::to_string(r.status));
-    check(r.body);
+    std::string bytes = take(r.body);
     in.uri = uri;
-    in.sha256 = sha256_of(r.body);
+    in.sha256 = sha256_of(bytes);
     in.retrieved = utc_now();
-    in.bytes = std::make_shared<const std::string>(r.body);
+    in.bytes = std::make_shared<const std::string>(std::move(bytes));
     keep(options.cache_dir, in);
     return in;
   }
@@ -186,10 +191,17 @@ real_place_inputs fetch_real_place(const real_place_params &p,
   if (!options.send)
     throw std::invalid_argument("real_place: fetch options have no send");
   const real_place_frame f = real_place_frame_of(p);
+  const std::string osm_url = p.osm() ? real_place_osm_url(p, f) : std::string();
   real_place_inputs inputs;
   const std::size_t n = static_cast<std::size_t>(f.rows) * static_cast<std::size_t>(f.cols);
-  inputs.dem = get(real_place_dem_url(f), n * 4 + (n + 7) / 8 + 4096, options,
-                   [&](const std::string &body) { decode_real_place_dem(body, f.rows, f.cols); });
+  inputs.dem =
+      get(real_place_dem_url(f), n * 4 + (n + 7) / 8 + 4096, options, [&](const std::string &body) {
+        decode_real_place_dem(body, f.rows, f.cols);
+        return body;
+      });
+  if (p.osm())
+    inputs.osm = get(osm_url, std::size_t(512) << 20, options,
+                     [](const std::string &body) { return osm::to_json(osm::parse(body)); });
   return inputs;
 }
 

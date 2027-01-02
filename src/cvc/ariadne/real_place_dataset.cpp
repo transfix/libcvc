@@ -20,6 +20,7 @@ namespace ariadne {
 namespace {
 
 constexpr const char *kDem = "dem";
+constexpr const char *kOsm = "osm";
 
 world::real_place_params params_of(const DataSpec &spec) {
   return world::real_place_params_from_json(spec.params);
@@ -36,7 +37,12 @@ std::vector<cvc::archive::file> real_place_sources(
     if (!cache.empty())
       options.cache_dir = (std::filesystem::path(cache) / "real_place").string();
     options.send = send;
-    return {{kDem, world::fetch_real_place(params_of(spec), options).dem.bytes}};
+    const world::real_place_params p = params_of(spec);
+    const world::real_place_inputs inputs = world::fetch_real_place(p, options);
+    std::vector<cvc::archive::file> files{{kDem, inputs.dem.bytes}};
+    if (p.osm())
+      files.push_back({kOsm, inputs.osm.bytes});
+    return files;
   } catch (const std::exception &e) {
     throw std::runtime_error("generate: real_place: " + std::string(e.what()));
   }
@@ -47,8 +53,13 @@ std::vector<cvc::archive::file> real_place_dataset(DataDecode &d) {
   try {
     const world::real_place_params p = params_of(d.spec);
     world::real_place_inputs inputs;
-    inputs.dem.uri = world::real_place_dem_url(world::real_place_frame_of(p));
+    const world::real_place_frame f = world::real_place_frame_of(p);
+    inputs.dem.uri = world::real_place_dem_url(f);
     inputs.dem.bytes = d.file(kDem);
+    if (p.osm()) {
+      inputs.osm.uri = world::real_place_osm_url(p, f);
+      inputs.osm.bytes = d.file(kOsm);
+    }
     files = world::real_place_bundle(d.app, p, inputs);
   } catch (const std::exception &e) {
     throw std::runtime_error("generate: real_place: " + std::string(e.what()));

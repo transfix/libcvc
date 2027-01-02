@@ -334,6 +334,8 @@ set(INCLUDE_FILES
   ../../inc/cvc/world/world_geometry.h
   ../../inc/cvc/world/city_bundle.h
   ../../inc/cvc/world/geo.h
+  ../../inc/cvc/world/int_polygon.h
+  ../../inc/cvc/world/osm.h
   ../../inc/cvc/world/grid.h
   ../../inc/cvc/world/heightfield.h
   ../../inc/cvc/world/scatter.h
@@ -761,8 +763,11 @@ set(SOURCE_FILES
   world/city_bundle.cpp
   world/world_bundle.cpp
   world/geo.cpp
+  world/int_polygon.cpp
+  world/osm.cpp
   world/real_place.cpp
   world/real_place_fetch.cpp
+  world/real_place_osm.cpp
   world/heightfield.cpp
   world/scatter.cpp
   world/roads.cpp

@@ -1,6 +1,7 @@
 # Real places: city geometry for any US city, from public data (RP1–RP7)
 
-Status: RP1, the design. Written 2026-12-26 against master 1c86cb78c. Nothing here is built yet.
+Status: RP1 to RP3 are built: the design, the terrain, and OpenStreetMap's buildings, streets,
+surfaces and water (§12 says how RP3 came out). Written 2026-12-26 against master 1c86cb78c.
 
 ## 0. What is asked
 
@@ -68,7 +69,7 @@ Why split them:
 |---|---|---|---|
 | Elevation | USGS 3DEP Bare Earth DEM, `elevation.nationalmap.gov/arcgis/rest/services/3DEPElevation/ImageServer` | Metadata: `pixelType F32`, 1 m pixels, at most 8000 x 8000 per request, native SR 3857. `exportImage?bbox=…&bboxSR=32614&imageSR=32614&size=100,100&format=bsq&pixelType=F32&f=image` over south Austin returned 41,250 bytes: 100 x 100 little-endian float32 rows (134.7–141.0 m) followed by a 1-bit-per-pixel validity mask (1,250 bytes, all valid). `format=tiff` and `lerc` also answer. The first `bsq` request was reset by the server and the retry succeeded. | Public domain. Credit as the service's `copyrightText` gives it ("USGS National Map 3D Elevation Program (3DEP)") |
 | Imagery | USGS NAIP, `imagery.nationalmap.gov/arcgis/rest/services/USGSNAIPImagery/ImageServer` | `exportImage … imageSR=32614 … format=png` returned a 200 x 200 PNG over the same 100 m box (rooftops and trees visible). The service's `?f=json` metadata returned 502 once. | Public domain (USDA NAIP). Credit USDA/USGS |
-| OSM | Overpass API, `[out:json]` | Not yet queried for this plan. `[date:"…"]` pins a snapshot, so the same query returns the same data later. | ODbL 1.0 (§9) |
+| OSM | Overpass API, `[out:json]` | Queried 2027-01-02. `[date:"…"]` pins a snapshot: the same box had 43 building and highway ways for 2012-01-01 and 798 for 2026-12-01. The reply's header has the time of the answer whatever the date, so the input is kept in a canonical form without it (§12). | ODbL 1.0 (§9) |
 | Lidar (RP6) | USGS 3DEP lidar point clouds, as COPC or Entwine (EPT) tiles of LAZ chunks | Not checked. Where the public, unauthenticated copies live (an AWS open-data bucket, Planetary Computer with a free token) is an RP6 task. laz-perf decodes both chunk forms. | Public domain |
 
 What follows from this:
@@ -200,3 +201,27 @@ changing it. libcvc keeps reading version 1 bundles as it does now.
 4. Packages of fetched cities: may they be published publicly on cvcpkg, with the OSM-derived files
    under ODbL, or should they stay in a private org?
 5. Which cities first for RP5? Austin's box, for comparison with the existing scene, plus one more?
+
+## 12. RP3 as built
+
+- **The input.** One Overpass query takes every layer's ways and multipolygons over the terrain's
+  rectangle. What is cached and hashed is the extract alone, in one canonical text
+  (`cvc/world/osm.h`), not the reply, whose header changes with each answer. `osm_date` pins the
+  day; without it a place keeps the day it was first fetched. A box over 30 km a side takes terrain
+  only.
+- **Exact geometry.** Every OSM position is a whole centimetre of the world's frame from the start,
+  and `cvc/world/int_polygon.h` clips, joins and triangulates on integers. `cvc::planar` does more,
+  but it is optional in a build, and a world must not depend on how libcvc was built.
+- **Buildings** (§6), with these choices: the walls reach 0.3 m below the lowest ground around them;
+  the roof is at least 2 m above the highest ground under it; `building:part` is not read, so a
+  building has one height; a footprint that crosses itself is left out and counted in
+  `buildings.json`'s `skipped`; buildings underground, planned, in ruins or under 1 m² are left out.
+- **Streets.** A way becomes straight segments between all its nodes, and an OSM node two ways share
+  is one node of the network. `roads.json` has one row a way and, for each segment, the index of its
+  way. Bridges and tunnels are in the network, marked, and not drawn or painted until RP7.
+- **Surfaces** are painted by cell centre, in this order: land use, then natural areas and parks
+  (the larger first), streams, water, car parks and plazas, then streets at their own width.
+- **Water** has no level in the manifest. `water_bodies.json` has each area's outline and the lowest
+  ground along its shore.
+- **Not done:** trees as props, the sea (OSM draws coastlines, not areas), and an area whose outline
+  passes wholly outside the box, such as a lake the whole box lies in, which the query does not find.
